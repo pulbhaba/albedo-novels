@@ -115,6 +115,20 @@ class InMemoryChapterRepository:
         pending = [chapter for chapter in self._chapters.values() if chapter.latest_version is None]
         return sorted(pending, key=lambda chapter: chapter.chapter_id)[:limit]
 
+    def initialize_published_word_count(self, novel_id: NovelId, chapter_id: ChapterId, word_count: int) -> bool:
+        chapter = self.get(novel_id, chapter_id)
+        if chapter is None or not chapter.is_published or chapter.published_word_count is not None:
+            return False
+        self._chapters[chapter_id] = replace(chapter, published_word_count=word_count)
+        return True
+
+    def list_missing_published_word_count(self, limit: int) -> list[Chapter]:
+        pending = [
+            chapter for chapter in self._chapters.values()
+            if chapter.is_published and chapter.published_word_count is None
+        ]
+        return sorted(pending, key=lambda chapter: chapter.chapter_id)[:limit]
+
     def _renumber(self, chapter_ids: Sequence[ChapterId]) -> None:
         for position, chapter_id in enumerate(chapter_ids, start=1):
             self._chapters[chapter_id] = replace(self._chapters[chapter_id], display_order=position)

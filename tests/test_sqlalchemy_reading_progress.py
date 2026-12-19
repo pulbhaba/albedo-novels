@@ -14,7 +14,8 @@ from sqlalchemy import create_engine, event, inspect, select
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import sessionmaker
 
-from albedo_novels_core.domain.models import ChapterId, NovelId, ReadingProgress, UserId
+from albedo_novels_core.domain.models import ChapterContent, ChapterId, NovelId, ReadingProgress, UserId
+from albedo_novels_infrastructure.composition import backfill_published_chapter_word_counts
 from albedo_novels_infrastructure.persistence.in_memory import InMemoryContentStorage
 from albedo_novels_infrastructure.persistence.migrations import MIGRATIONS, run_migrations
 from albedo_novels_infrastructure.persistence.sqlalchemy import (
@@ -85,6 +86,10 @@ def test_numbering_skips_drafts(world: ReadingWorld) -> None:
 
 def test_numbering_follows_reorder_unpublish_and_delete(world: ReadingWorld) -> None:
     scenarios.check_numbering_follows_reorder_unpublish_and_delete(world)
+
+
+def test_reader_word_counts_ignore_unpublished_edits(world: ReadingWorld) -> None:
+    scenarios.check_reader_word_counts_ignore_unpublished_edits(world)
 
 
 def test_progress_round_trip_and_reader_views(world: ReadingWorld) -> None:
@@ -204,7 +209,7 @@ def test_reading_progress_migration_is_idempotent(tmp_path) -> None:
         assert run_migrations(engine, MIGRATIONS[:6])[-1] == "0006"
         assert "reading_progress" not in inspect(engine).get_table_names()
 
-        assert run_migrations(engine) == ["0007"]
+        assert run_migrations(engine, MIGRATIONS[:7]) == ["0007"]
 
         inspector = inspect(engine)
         assert {column["name"] for column in inspector.get_columns("reading_progress")} == {
@@ -219,7 +224,7 @@ def test_reading_progress_migration_is_idempotent(tmp_path) -> None:
             connection.exec_driver_sql("DROP INDEX reading_progress_chapter_idx")
             MIGRATIONS[6].apply(connection)
         assert "reading_progress_chapter_idx" in {index["name"] for index in inspect(engine).get_indexes("reading_progress")}
-        assert run_migrations(engine) == []
+        assert run_migrations(engine, MIGRATIONS[:7]) == []
     finally:
         engine.dispose()
 
@@ -231,3 +236,42 @@ def test_progress_ids_round_trip_as_domain_types(world: ReadingWorld) -> None:
     stored = world.progress.get(READER.user_id, serial.novel_id)
 
     assert (stored.novel_id, stored.chapter_id, stored.user_id) == (NovelId(serial.novel_id), ChapterId(serial.a), READER.user_id)
+
+
+def test_published_word_count_migration_and_backfill(tmp_path) -> None:
+    url = f"sqlite:///{tmp_path / 'words.db'}"
+    engine = create_engine(url)
+    try:
+        run_migrations(engine, MIGRATIONS[:7])
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "INSERT INTO novels (id, title, author_id, status, created_at, updated_at, completion_status)"
+                " VALUES ('n', 'Serial', 'author-1', 'published', '2026-01-01', '2026-01-01', 'ongoing')"
+            )
+            for chapter_id, order, status, words, published, latest in (
+                ("clean", 1, "published", 3, 1, 1),
+                ("pending", 2, "published", 9, 1, 2),
+                ("draft", 3, "draft", 5, None, 1),
+            ):
+                connection.exec_driver_sql(
+                    "INSERT INTO chapters (id, novel_id, title, display_order, status, word_count,"
+                    f" published_version, latest_version) VALUES ('{chapter_id}', 'n', 'T', {order}, '{status}',"
+                    f" {words}, {'NULL' if published is None else published}, {latest})"
+                )
+
+        assert run_migrations(engine) == ["0008"]
+        with engine.connect() as connection:
+            counts = dict(connection.exec_driver_sql("SELECT id, published_word_count FROM chapters").all())
+        assert counts == {"clean": 3, "pending": None, "draft": None}
+        assert run_migrations(engine) == []
+
+        content = InMemoryContentStorage()
+        content.save(ChapterContent(NovelId("n"), ChapterId("pending"), 1, "Published two", "2026-01-01", UserId("author-1")))
+        sessions = sessionmaker(bind=engine, expire_on_commit=False)
+        assert backfill_published_chapter_word_counts(sessions, content) == 1
+        assert backfill_published_chapter_word_counts(sessions, content) == 0
+        with engine.connect() as connection:
+            counts = dict(connection.exec_driver_sql("SELECT id, published_word_count FROM chapters").all())
+        assert counts == {"clean": 3, "pending": 2, "draft": None}
+    finally:
+        engine.dispose()

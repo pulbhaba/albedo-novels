@@ -415,7 +415,7 @@ others. Numbers follow reorder, publish, unpublish, and delete immediately.
   | `number` | integer | 1-based position among the published chapters |
   | `publishedAt` | ISO-8601 string | First publication |
   | `lastPublishedAt` | ISO-8601 string | Most recent publication |
-  | `wordCount` | integer | Words in the working draft (equal to the published text unless the chapter has unpublished changes) |
+  | `wordCount` | integer | Words in the published body, as in the chapter content; unpublished edits are never counted |
 
 - `GET /novels/{novelId}/chapters/{chapterId}` returns the published version
   only. Draft chapters, unpublished edits, and chapters of hidden books are
@@ -525,6 +525,7 @@ edited; schema changes add a new migration.
 | `0005` | Normalize stored ISBNs; when two novels normalize to the same ISBN, the oldest (`created_at`, then ID) keeps it and the others are set to `null` with a logged warning |
 | `0006` | Add chapter `created_at` (backfilled from the novel's `created_at`), `updated_at` (backfilled from `published_at`, else the novel's `updated_at`), `last_published_at` (backfilled from `published_at` for published chapters), `word_count` (default `0`), `published_version`, and `latest_version` |
 | `0007` | Create `reading_progress` (`user_id`, `novel_id`, `chapter_id`, `position` double, `updated_at`; primary key `user_id, novel_id`; foreign keys to `novels` and `chapters` with `ON DELETE CASCADE`; indexes on `novel_id` and `chapter_id`) |
+| `0008` | Add `chapters.published_word_count` (words in the published body, used by reader views; `NULL` while a draft). Backfilled from `word_count` for published chapters without unpublished changes; the remaining published chapters are backfilled from content storage after migrating (see below) |
 
 Migration `0006` cannot read chapter bodies, which live in content storage, so
 it leaves `latest_version` `NULL` for existing chapters. A backfill then sets
@@ -536,7 +537,12 @@ idempotent and never overwrites other changes. The local runner runs it at
 startup right after the migrations (`prepare_local_database()`); deployments
 run `migrate_mysql_database()` from
 `albedo_novels_infrastructure.composition` as a one-off job (migrations plus
-backfill from S3).
+backfill from S3). Both also store `published_word_count` for published
+chapters that migration `0008` left `NULL` (published chapters with pending
+changes, or not yet reconciled), counting the published version in content
+storage with a conditional `UPDATE ... WHERE published_word_count IS NULL`.
+Until then the reader chapter list counts the published version from content
+storage without writing.
 
 Until a chapter is backfilled, read paths (reader and manuscript `GET`s) derive
 its versions from content storage without writing anything. Write paths

@@ -19,10 +19,11 @@ from albedo_novels_core.application import (
     ForbiddenError,
     NotFoundError,
     NovelUseCases,
+    SaveDraftCommand,
     SaveProgressCommand,
     ValidationError,
 )
-from albedo_novels_core.domain.models import ChapterId, NovelId, UserContext, UserId
+from albedo_novels_core.domain.models import ChapterId, NovelId, UserContext, UserId, count_words
 
 
 OWNER = UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}))
@@ -148,6 +149,30 @@ def check_numbering_follows_reorder_unpublish_and_delete(world: ReadingWorld) ->
     world.chapters.delete_chapter(OWNER, s.novel_id, s.d1)
     assert world.numbers(s.novel_id) == [(s.c, 1), (s.b, 2)]
     assert world.navigation(s.novel_id, s.c) == (1, None, s.b, 2)
+
+
+def check_reader_word_counts_ignore_unpublished_edits(world: ReadingWorld) -> None:
+    s = world.serial()
+
+    def reader_counts() -> tuple[int, int]:
+        listed = next(item for item in world.chapters.list_chapters(READER, s.novel_id) if item.chapter_id == s.b)
+        content = world.drafts.get_published(READER, s.novel_id, s.b)
+        return listed.word_count, count_words(content.content.body)
+
+    world.drafts.save_draft(OWNER, s.novel_id, s.b, SaveDraftCommand("A much longer unpublished edit of chapter b"))
+
+    assert reader_counts() == (4, 4)
+    manuscript = next(item for item in world.chapters.list_manuscript_chapters(OWNER, s.novel_id) if item.chapter_id == s.b)
+    assert (manuscript.word_count, manuscript.has_unpublished_changes) == (8, True)
+
+    world.chapters.publish_chapter(OWNER, s.novel_id, s.b)
+    assert reader_counts() == (8, 8)
+
+    world.chapters.unpublish_chapter(OWNER, s.novel_id, s.b)
+    assert world.chapter_repo.get(s.novel_id, s.b).published_word_count is None
+    world.drafts.save_draft(OWNER, s.novel_id, s.b, SaveDraftCommand("Short again"))
+    world.chapters.publish_chapter(OWNER, s.novel_id, s.b)
+    assert reader_counts() == (2, 2)
 
 
 def check_progress_round_trip_and_reader_views(world: ReadingWorld) -> None:

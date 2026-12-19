@@ -582,6 +582,49 @@ def _ensure_reconciled(
         reconcile_chapter_versions(chapters, content, uow, novel_id, chapter_id)
 
 
+def _published_body_word_count(content: ContentStoragePort | None, chapter: Chapter) -> int:
+    """Count the words of the version readers see, read from content storage."""
+    version = chapter.visible_published_version
+    stored = content.get_version(chapter.novel_id, chapter.chapter_id, version) if content is not None and version else None
+    return count_words(stored.body) if stored is not None else 0
+
+
+def _published_word_count(chapters: ChapterRepository, content: ContentStoragePort | None, chapter: Chapter) -> int:
+    """The published body's word count; derived without writing when not yet stored."""
+    if chapter.published_word_count is not None:
+        return chapter.published_word_count
+    return _published_body_word_count(content, _read_view(chapters, content, chapter))
+
+
+def backfill_published_word_counts(
+    chapters: ChapterRepository,
+    content: ContentStoragePort | None,
+    batch_size: int = 100,
+) -> int:
+    """Store the published word count of published chapters that lack it; return how many. Idempotent.
+
+    Run after :func:`backfill_chapter_versions` so every chapter has its
+    published version. Each write is a conditional update of that column only.
+    """
+    updated = 0
+    seen: set[tuple[NovelId, ChapterId]] = set()
+    while True:
+        pending = [
+            chapter
+            for chapter in chapters.list_missing_published_word_count(batch_size)
+            if (chapter.novel_id, chapter.chapter_id) not in seen
+        ]
+        if not pending:
+            return updated
+        for chapter in pending:
+            seen.add((chapter.novel_id, chapter.chapter_id))
+            if chapter.needs_reconciliation:
+                continue
+            words = _published_body_word_count(content, chapter)
+            if chapters.initialize_published_word_count(chapter.novel_id, chapter.chapter_id, words):
+                updated += 1
+
+
 def _draft_body(content: ContentStoragePort | None, chapter: Chapter) -> str:
     if not chapter.latest_version or content is None:
         return ""
@@ -750,7 +793,10 @@ class ChapterMetadataUseCases:
         published = published_in_reading_order(self._chapters.list_by_novel(novel_id))
         if novel.status != NovelStatus.PUBLISHED or not published:
             raise NotFoundError("Novel was not found.")
-        return [ReaderChapter(chapter, number) for number, chapter in enumerate(published, start=1)]
+        return [
+            ReaderChapter(chapter, number, _published_word_count(self._chapters, self._content, chapter))
+            for number, chapter in enumerate(published, start=1)
+        ]
 
     def list_manuscript_chapters(self, user: UserContext, novel_id: NovelId) -> list[Chapter]:
         _require_editor(user)
@@ -821,7 +867,8 @@ class ChapterMetadataUseCases:
             chapter = _derived_versions(content, chapter)
             if not chapter.title.strip():
                 raise ValidationError("title", "Give the chapter a title before publishing it.")
-            if not _draft_body(content, chapter).strip():
+            body = _draft_body(content, chapter)
+            if not body.strip():
                 raise ValidationError("body", "Write the chapter before publishing it.")
             if chapter.is_published and not chapter.has_unpublished_changes:
                 return chapter
@@ -830,7 +877,7 @@ class ChapterMetadataUseCases:
                 self._novels.save(novel.publish(updated_at=now, last_modified_user_id=user.user_id))
             else:
                 self._novels.save(novel.touch(updated_at=now, last_modified_user_id=user.user_id))
-            return self._chapters.save(chapter.publish(published_at=now))
+            return self._chapters.save(chapter.publish(published_at=now, word_count=count_words(body)))
 
     def unpublish_chapter(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> Chapter:
         """Hide a chapter from readers, keeping its content; a draft is left as is."""

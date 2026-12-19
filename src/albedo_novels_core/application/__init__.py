@@ -42,6 +42,7 @@ from albedo_novels_core.application.use_cases import (
     SaveDraftCommand,
     SaveProgressCommand,
     backfill_chapter_versions,
+    backfill_published_word_counts,
     reconcile_chapter_versions,
 )
 
@@ -78,5 +79,6 @@ __all__ = [
     "SaveDraftCommand",
     "SaveProgressCommand",
     "backfill_chapter_versions",
+    "backfill_published_word_counts",
     "reconcile_chapter_versions",
 ]

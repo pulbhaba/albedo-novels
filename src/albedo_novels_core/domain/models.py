@@ -365,6 +365,11 @@ class Chapter:
     it only while ``status`` is published. ``latest_version`` is ``None`` for
     rows written before versions were tracked, until they are reconciled with
     content storage.
+
+    ``word_count`` counts the working draft (author views);
+    ``published_word_count`` counts the published body (reader views). It is
+    set on every publication, cleared on unpublish, and ``None`` for a
+    published chapter stored before it was tracked, until it is backfilled.
     """
 
     novel_id: NovelId
@@ -379,6 +384,7 @@ class Chapter:
     word_count: int = 0
     published_version: int | None = None
     latest_version: int | None = None
+    published_word_count: int | None = None
 
     @property
     def is_published(self) -> bool:
@@ -407,26 +413,35 @@ class Chapter:
         """
         return not self.latest_version or self.latest_version == self.published_version
 
-    def publish(self, published_at: str | None = None) -> "Chapter":
-        """Publish the working draft; ``publishedAt`` keeps the first publication."""
+    def publish(self, published_at: str | None = None, word_count: int | None = None) -> "Chapter":
+        """Publish the working draft; ``publishedAt`` keeps the first publication.
+
+        ``word_count`` is the published body's count; it defaults to the
+        working draft's, which is the body being published.
+        """
         return replace(
             self,
             status=ChapterStatus.PUBLISHED,
             published_at=self.published_at or published_at,
             last_published_at=published_at,
             published_version=self.latest_version or 0,
+            published_word_count=self.word_count if word_count is None else word_count,
         )
 
     def unpublish(self, updated_at: str) -> "Chapter":
-        return replace(self, status=ChapterStatus.DRAFT, updated_at=updated_at)
+        return replace(self, status=ChapterStatus.DRAFT, updated_at=updated_at, published_word_count=None)
 
 
 @dataclass(frozen=True)
 class ReaderChapter:
-    """A published chapter with its 1-based number among the published chapters."""
+    """A published chapter with its 1-based number among the published chapters.
+
+    ``word_count`` counts the published body, never unpublished edits.
+    """
 
     chapter: Chapter
     number: int
+    word_count: int = 0
 
     @property
     def chapter_id(self) -> ChapterId:

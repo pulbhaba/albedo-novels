@@ -613,7 +613,7 @@ def reader_chapter_to_dict(item: ReaderChapter) -> dict[str, Any]:
         "number": item.number,
         "publishedAt": chapter.published_at,
         "lastPublishedAt": chapter.last_published_at,
-        "wordCount": chapter.word_count,
+        "wordCount": item.word_count,
     }
 
 

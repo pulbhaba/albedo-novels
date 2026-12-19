@@ -11,6 +11,7 @@ from albedo_novels_core.application import (
     ChapterMetadataUseCases,
     NovelUseCases,
     backfill_chapter_versions,
+    backfill_published_word_counts,
 )
 from albedo_novels_core.application.ports import ContentStoragePort
 from albedo_novels_infrastructure.aws.s3_content_storage import S3ContentStorage
@@ -192,10 +193,24 @@ def backfill_legacy_chapter_versions(
     return backfill_chapter_versions(SqlAlchemyChapterRepository(sessions), content_storage, sessions)
 
 
+def backfill_published_chapter_word_counts(
+    session_factory: SessionFactory,
+    content_storage: ContentStoragePort,
+) -> int:
+    """Store the published word count of published chapters left unset by migration 0008.
+
+    Run after :func:`backfill_legacy_chapter_versions`. Idempotent; returns
+    how many chapters were updated.
+    """
+    return backfill_published_word_counts(SqlAlchemyChapterRepository(TransactionalSessions(session_factory)), content_storage)
+
+
 def prepare_local_database(database_url: str) -> int:
-    """Local startup: apply migrations, then backfill legacy chapter versions."""
+    """Local startup: apply migrations, then backfill legacy chapter versions and published word counts."""
     initialize_database_schema(database_url)
-    return backfill_legacy_chapter_versions(_mysql_session_factory(), _local_content_storage())
+    updated = backfill_legacy_chapter_versions(_mysql_session_factory(), _local_content_storage())
+    backfill_published_chapter_word_counts(_mysql_session_factory(), _local_content_storage())
+    return updated
 
 
 def migrate_mysql_database() -> int:
@@ -205,7 +220,9 @@ def migrate_mysql_database() -> int:
     release that needs new migrations.
     """
     initialize_database_schema(configured_database_url() or DEFAULT_NOVELS_DB_URL)
-    return backfill_legacy_chapter_versions(_mysql_session_factory(), _s3_content_storage())
+    updated = backfill_legacy_chapter_versions(_mysql_session_factory(), _s3_content_storage())
+    backfill_published_chapter_word_counts(_mysql_session_factory(), _s3_content_storage())
+    return updated
 
 
 @lru_cache(maxsize=1)

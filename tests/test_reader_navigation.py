@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import pytest
 
+from dataclasses import replace
+
+from albedo_novels_core.application import SaveDraftCommand, backfill_published_word_counts
 from albedo_novels_core.domain.models import Chapter, LibraryEntry, ReadingProgress
 from albedo_novels_infrastructure.persistence.in_memory import (
     InMemoryChapterRepository,
@@ -81,6 +84,10 @@ def test_numbering_follows_reorder_unpublish_and_delete(world: ReadingWorld) -> 
     scenarios.check_numbering_follows_reorder_unpublish_and_delete(world)
 
 
+def test_reader_word_counts_ignore_unpublished_edits(world: ReadingWorld) -> None:
+    scenarios.check_reader_word_counts_ignore_unpublished_edits(world)
+
+
 def test_progress_round_trip_and_reader_views(world: ReadingWorld) -> None:
     scenarios.check_progress_round_trip_and_reader_views(world)
 
@@ -150,3 +157,22 @@ def test_use_cases_without_progress_storage_still_serve_reader_views() -> None:
     assert world.novels.get_novel_detail(READER, serial.novel_id).in_library
     with pytest.raises(RuntimeError):
         world.save(serial.novel_id, serial.a)
+
+
+def test_unstored_published_word_counts_are_derived_on_read_and_backfilled_once(world: ReadingWorld) -> None:
+    serial = world.serial()
+    world.drafts.save_draft(scenarios.OWNER, serial.novel_id, serial.b, SaveDraftCommand("An unpublished edit with more words"))
+    for chapter_id in (serial.a, serial.b):
+        stored = world.chapter_repo.get(serial.novel_id, chapter_id)
+        InMemoryChapterRepository.save(world.chapter_repo, replace(stored, published_word_count=None))
+    writes = world.chapter_repo.writes
+
+    listed = {item.chapter_id: item.word_count for item in world.chapters.list_chapters(READER, serial.novel_id)}
+
+    assert (listed[serial.a], listed[serial.b]) == (4, 4)
+    assert world.chapter_repo.writes == writes
+    assert backfill_published_word_counts(world.chapter_repo, world.content) == 2
+    assert backfill_published_word_counts(world.chapter_repo, world.content) == 0
+    assert world.chapter_repo.get(serial.novel_id, serial.b).published_word_count == 4
+    assert not world.chapter_repo.initialize_published_word_count(serial.novel_id, serial.b, 99)
+    assert not world.chapter_repo.initialize_published_word_count(serial.novel_id, serial.d1, 99)

@@ -106,6 +106,15 @@ class ChapterRepository(Protocol):
     def list_unreconciled(self, limit: int) -> list[Chapter]:
         """Return up to ``limit`` chapters whose ``latest_version`` is unset."""
 
+    def initialize_published_word_count(self, novel_id: NovelId, chapter_id: ChapterId, word_count: int) -> bool:
+        """Set the published word count of a published chapter whose count is unset.
+
+        A conditional update of that column only; returns whether a row changed.
+        """
+
+    def list_missing_published_word_count(self, limit: int) -> list[Chapter]:
+        """Return up to ``limit`` published chapters whose published word count is unset."""
+
 
 class UnitOfWork(Protocol):
     """Group repository writes into one transaction where the store supports it."""

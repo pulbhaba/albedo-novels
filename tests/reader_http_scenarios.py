@@ -72,6 +72,25 @@ def check_chapter_list_and_content_navigation(send: Send) -> None:
     assert (moved["number"], moved["previousChapterId"], moved["nextChapterId"]) == (2, second, None)
 
 
+def check_reader_word_counts_ignore_unpublished_edits(send: Send) -> None:
+    path = f"/manuscripts/{NOVEL}/chapters/{FIRST}"
+
+    def reader_counts() -> tuple[int, int]:
+        _, listed = send("GET", f"/novels/{NOVEL}/chapters")
+        _, content = send("GET", f"/novels/{NOVEL}/chapters/{FIRST}")
+        return listed["items"][0]["wordCount"], content["wordCount"]
+
+    _, edited = send("PUT", path, roles=EDITOR, body={"body": "One two three four five six seven eight nine ten eleven"})
+
+    assert (edited["wordCount"], edited["hasUnpublishedChanges"]) == (11, True)
+    assert reader_counts() == (7, 7)
+    _, manuscript = send("GET", f"/manuscripts/{NOVEL}/chapters", roles=EDITOR)
+    assert manuscript["items"][0]["wordCount"] == 11
+
+    send("POST", path + "/publish", roles=EDITOR)
+    assert reader_counts() == (11, 11)
+
+
 def check_progress_round_trip(send: Send) -> None:
     _, second = _add_chapters(send)
 
@@ -179,6 +198,7 @@ SCENARIOS = pytest.mark.parametrize(
     "scenario",
     [
         check_chapter_list_and_content_navigation,
+        check_reader_word_counts_ignore_unpublished_edits,
         check_progress_round_trip,
         check_progress_rejections,
         check_library_and_novel_detail,

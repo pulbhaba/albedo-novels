@@ -113,6 +113,9 @@ class ChapterRow(Base):
     # NULL marks a row written before versions were tracked; the use cases
     # reconcile it with content storage on first access.
     latest_version: Mapped[int | None] = mapped_column(nullable=True)
+    # Words in the published body; NULL while a draft and for published rows
+    # stored before it was tracked, until they are backfilled.
+    published_word_count: Mapped[int | None] = mapped_column(nullable=True)
 
 
 class ReadingProgressRow(Base):
@@ -751,6 +754,32 @@ class SqlAlchemyChapterRepository:
             ).all()
             return [_chapter_from_row(row) for row in rows]
 
+    def initialize_published_word_count(self, novel_id: NovelId, chapter_id: ChapterId, word_count: int) -> bool:
+        with self._session_factory() as session:
+            result = session.execute(
+                update(ChapterRow)
+                .where(
+                    ChapterRow.id == str(chapter_id),
+                    ChapterRow.novel_id == str(novel_id),
+                    ChapterRow.status == ChapterStatus.PUBLISHED.value,
+                    ChapterRow.published_word_count.is_(None),
+                )
+                .values(published_word_count=word_count)
+                .execution_options(synchronize_session=False)
+            )
+            session.commit()
+            return bool(result.rowcount)
+
+    def list_missing_published_word_count(self, limit: int) -> list[Chapter]:
+        with self._session_factory() as session:
+            rows = session.scalars(
+                select(ChapterRow)
+                .where(ChapterRow.status == ChapterStatus.PUBLISHED.value, ChapterRow.published_word_count.is_(None))
+                .order_by(ChapterRow.id.asc())
+                .limit(limit)
+            ).all()
+            return [_chapter_from_row(row) for row in rows]
+
 
 def _lock_novel(session: Session, novel_id: NovelId) -> None:
     session.execute(select(NovelRow.id).where(NovelRow.id == str(novel_id)).with_for_update())
@@ -801,6 +830,7 @@ def _copy_chapter_to_row(chapter: Chapter, row: ChapterRow) -> None:
     row.word_count = chapter.word_count
     row.published_version = chapter.published_version
     row.latest_version = chapter.latest_version
+    row.published_word_count = chapter.published_word_count
 
 
 def _chapter_from_row(row: ChapterRow) -> Chapter:
@@ -817,6 +847,7 @@ def _chapter_from_row(row: ChapterRow) -> Chapter:
         word_count=int(row.word_count or 0),
         published_version=row.published_version,
         latest_version=row.latest_version,
+        published_word_count=row.published_word_count,
     )
 
 

@@ -206,7 +206,7 @@ def test_chapter_lifecycle_migration_backfills_existing_chapters(legacy_url: str
                 "UPDATE chapters SET status = 'published', published_at = '2026-01-04' WHERE id = 'c-1'"
             )
 
-        assert run_migrations(engine) == ["0006", "0007"]
+        assert run_migrations(engine) == ["0006", "0007", "0008"]
         _assert_matches_models(engine)
         with engine.connect() as connection:
             rows = connection.exec_driver_sql(
