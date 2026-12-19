@@ -94,6 +94,26 @@ class InMemoryChapterRepository:
         for chapter in self.list_by_novel(novel_id):
             del self._chapters[chapter.chapter_id]
 
+    def initialize_versions(
+        self,
+        novel_id: NovelId,
+        chapter_id: ChapterId,
+        latest_version: int,
+        published_version: int | None,
+        word_count: int,
+    ) -> bool:
+        chapter = self.get(novel_id, chapter_id)
+        if chapter is None or chapter.latest_version is not None:
+            return False
+        self._chapters[chapter_id] = replace(
+            chapter, latest_version=latest_version, published_version=published_version, word_count=word_count
+        )
+        return True
+
+    def list_unreconciled(self, limit: int) -> list[Chapter]:
+        pending = [chapter for chapter in self._chapters.values() if chapter.latest_version is None]
+        return sorted(pending, key=lambda chapter: chapter.chapter_id)[:limit]
+
     def _renumber(self, chapter_ids: Sequence[ChapterId]) -> None:
         for position, chapter_id in enumerate(chapter_ids, start=1):
             self._chapters[chapter_id] = replace(self._chapters[chapter_id], display_order=position)

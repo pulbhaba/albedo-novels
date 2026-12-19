@@ -87,6 +87,23 @@ class ChapterRepository(Protocol):
     def delete_by_novel(self, novel_id: NovelId) -> None:
         """Delete every chapter of one novel."""
 
+    def initialize_versions(
+        self,
+        novel_id: NovelId,
+        chapter_id: ChapterId,
+        latest_version: int,
+        published_version: int | None,
+        word_count: int,
+    ) -> bool:
+        """Set the version columns and word count of a chapter whose ``latest_version`` is unset.
+
+        A conditional update that leaves every other column alone; returns
+        whether a row changed.
+        """
+
+    def list_unreconciled(self, limit: int) -> list[Chapter]:
+        """Return up to ``limit`` chapters whose ``latest_version`` is unset."""
+
 
 class UnitOfWork(Protocol):
     """Group repository writes into one transaction where the store supports it."""

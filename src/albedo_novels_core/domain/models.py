@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
+import re
 import unicodedata
 from typing import Any, Mapping, NewType
 
@@ -208,9 +209,37 @@ class LibraryNovel:
 DEFAULT_CHAPTER_TITLE = "Untitled chapter"
 
 
+# Scripts written without spaces between words: every character counts as a
+# word. Han (CJK unified ideographs, extensions, compatibility), Hiragana,
+# Katakana (including half-width), and Hangul (syllables and jamo).
+_CHARACTER_WORD = re.compile(
+    "["
+    "\u1100-\u11ff"  # Hangul Jamo
+    "\u3040-\u309f"  # Hiragana
+    "\u30a0-\u30ff"  # Katakana
+    "\u3130-\u318f"  # Hangul Compatibility Jamo
+    "\u31f0-\u31ff"  # Katakana Phonetic Extensions
+    "\u3400-\u4dbf"  # CJK Extension A
+    "\u4e00-\u9fff"  # CJK Unified Ideographs
+    "\ua960-\ua97f"  # Hangul Jamo Extended-A
+    "\uac00-\ud7af"  # Hangul Syllables
+    "\ud7b0-\ud7ff"  # Hangul Jamo Extended-B
+    "\uf900-\ufaff"  # CJK Compatibility Ideographs
+    "\uff66-\uff9f"  # Half-width Katakana
+    "\uffa0-\uffdc"  # Half-width Hangul
+    "\U00020000-\U0003134f"  # CJK Extensions B-G
+    "]"
+)
+
+
 def count_words(body: str) -> int:
-    """Count whitespace-separated words in a chapter body."""
-    return len(body.split())
+    """Count words in a chapter body.
+
+    Each Han, Hiragana, Katakana, or Hangul character counts as one word;
+    other text (Latin, Sinhala, and so on) counts whitespace-separated words.
+    """
+    characters = len(_CHARACTER_WORD.findall(body))
+    return characters + len(_CHARACTER_WORD.sub(" ", body).split())
 
 
 @dataclass(frozen=True)

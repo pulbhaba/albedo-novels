@@ -34,6 +34,8 @@ from albedo_novels_core.application.use_cases import (
     ChapterMetadataUseCases,
     NoTransaction,
     SaveDraftCommand,
+    backfill_chapter_versions,
+    reconcile_chapter_versions,
 )
 
 __all__ = [
@@ -64,4 +66,6 @@ __all__ = [
     "UpdateNovelCommand",
     "NoTransaction",
     "SaveDraftCommand",
+    "backfill_chapter_versions",
+    "reconcile_chapter_versions",
 ]

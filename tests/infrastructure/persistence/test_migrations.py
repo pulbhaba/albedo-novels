@@ -10,6 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from albedo_novels_core.domain.metadata import DEFAULT_GENRES
 from albedo_novels_core.application import ChapterContentUseCases
 from albedo_novels_core.domain.models import ChapterContent, ChapterId, CompletionStatus, NovelId, UserContext, UserId
+from albedo_novels_infrastructure.composition import backfill_legacy_chapter_versions
 from albedo_novels_infrastructure.persistence.in_memory import InMemoryContentStorage
 from albedo_novels_infrastructure.persistence.migrations import MIGRATIONS, Migration, run_migrations
 from albedo_novels_infrastructure.persistence.sqlalchemy import (
@@ -218,8 +219,8 @@ def test_chapter_lifecycle_migration_backfills_existing_chapters(legacy_url: str
         ]
         assert run_migrations(engine) == []
 
-        # Bodies live in content storage, so versions are reconciled on first access:
-        # the published chapter publishes its latest stored version.
+        # Bodies live in content storage. Readers derive the versions without
+        # writing; the backfill persists them, once.
         sessions = sessionmaker(bind=engine, expire_on_commit=False)
         content = InMemoryContentStorage()
         for version in (1, 2):
@@ -228,10 +229,16 @@ def test_chapter_lifecycle_migration_backfills_existing_chapters(legacy_url: str
         published = ChapterContentUseCases(
             SqlAlchemyNovelRepository(sessions), content, _Clock(), SqlAlchemyChapterRepository(sessions)
         ).get_published(reader, NovelId("n-old"), ChapterId("c-1"))
-        stored = SqlAlchemyChapterRepository(sessions).get(NovelId("n-old"), ChapterId("c-1"))
         assert (published.content.version, published.content.body) == (2, "Text v2")
+        assert SqlAlchemyChapterRepository(sessions).get(NovelId("n-old"), ChapterId("c-1")).needs_reconciliation
+
+        assert backfill_legacy_chapter_versions(sessions, content) == 2
+        assert backfill_legacy_chapter_versions(sessions, content) == 0
+        stored = SqlAlchemyChapterRepository(sessions).get(NovelId("n-old"), ChapterId("c-1"))
         assert (stored.latest_version, stored.published_version, stored.word_count) == (2, 2, 2)
         assert not stored.has_unpublished_changes
+        unpublished = SqlAlchemyChapterRepository(sessions).get(NovelId("n-old"), ChapterId("c-2"))
+        assert (unpublished.latest_version, unpublished.published_version, unpublished.title) == (0, None, "Second")
     finally:
         engine.dispose()
 

@@ -328,7 +328,7 @@ Returned by the manuscript chapter routes.
 | `createdAt`, `updatedAt` | ISO-8601 string | `updatedAt` moves on every draft save, rename, publish, and unpublish (not on reorder) |
 | `publishedAt` | ISO-8601 string or `null` | First publication; kept after unpublishing |
 | `lastPublishedAt` | ISO-8601 string or `null` | Most recent publication (including publishing changes) |
-| `wordCount` | integer | Whitespace-separated words in the working draft |
+| `wordCount` | integer | Words in the working draft: each Han, Hiragana, Katakana, or Hangul character counts as one word; other scripts (Latin, Sinhala, …) count whitespace-separated words |
 | `hasUnpublishedChanges` | boolean | `true` when the chapter is published and the draft differs from the published version |
 | `publishedVersion` | integer or `null` | Version readers see; `null` while the chapter is a draft |
 | `latestVersion` | integer | Working-draft version; `0` means no stored body (empty draft) |
@@ -452,14 +452,27 @@ edited; schema changes add a new migration.
 | `0006` | Add chapter `created_at` (backfilled from the novel's `created_at`), `updated_at` (backfilled from `published_at`, else the novel's `updated_at`), `last_published_at` (backfilled from `published_at` for published chapters), `word_count` (default `0`), `published_version`, and `latest_version` |
 
 Migration `0006` cannot read chapter bodies, which live in content storage, so
-it leaves `latest_version` `NULL` for existing chapters. The service reconciles
-such a chapter on first access: `latest_version` becomes the latest stored
-version (or `0`), a published chapter gets `published_version` equal to it
-(what readers were already shown), and `word_count` is computed.
+it leaves `latest_version` `NULL` for existing chapters. A backfill then sets
+`latest_version` to the latest stored version (or `0`), gives a published
+chapter `published_version` equal to it (what readers were already shown), and
+computes `word_count`. It writes only those columns, with a conditional
+`UPDATE ... WHERE latest_version IS NULL` under the chapter row lock, so it is
+idempotent and never overwrites other changes. The local runner runs it at
+startup right after the migrations (`prepare_local_database()`); deployments
+run `migrate_mysql_database()` from
+`albedo_novels_infrastructure.composition` as a one-off job (migrations plus
+backfill from S3).
+
+Until a chapter is backfilled, read paths (reader and manuscript `GET`s) derive
+its versions from content storage without writing anything. Write paths
+(draft save, rename, publish, unpublish) first persist the versions the same
+way in their own committed transaction, before any newer body is stored, so a
+reader can never mistake an unpublished draft for the published version.
 
 The Lambda runner does not migrate at cold start; apply migrations to a
-deployed database (for example by calling `initialize_database_schema()` from
-a one-off job) before deploying a release that needs them.
+deployed database (by calling `migrate_mysql_database()` from a one-off job,
+which also runs the chapter version backfill) before deploying a release that
+needs them.
 
 The Lambda runner uses `build_mysql_http_strategies()` to wire the novel,
 library, and chapter metadata routes to SQLAlchemy repositories using

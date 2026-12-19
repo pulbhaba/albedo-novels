@@ -7,6 +7,7 @@ from itertools import count
 import pytest
 
 from albedo_novels_core.application import (
+    backfill_chapter_versions,
     ChapterContentUseCases,
     ChapterMetadataUseCases,
     ConflictError,
@@ -24,9 +25,11 @@ from albedo_novels_core.domain.models import (
     ChapterId,
     ChapterStatus,
     LibraryEntry,
+    NovelId,
     NovelStatus,
     UserContext,
     UserId,
+    count_words,
 )
 from albedo_novels_infrastructure.persistence.in_memory import (
     InMemoryChapterRepository,
@@ -267,20 +270,109 @@ def test_delete_manuscript_removes_chapters_content_and_favorites(world: World) 
         world.novels.delete_manuscript(OWNER, world.novel_id)
 
 
-def test_legacy_chapters_are_reconciled_from_content_storage_on_first_access(world: World) -> None:
+def _legacy_published_chapter(world: World) -> ChapterId:
+    """A published chapter from before version tracking, with two stored versions."""
     legacy = ChapterId("legacy")
     world.chapter_repo.save(Chapter(world.novel_id, legacy, "Old", 1, ChapterStatus.PUBLISHED, published_at="2026-01-01"))
     for version in (1, 2):
         world.content.save(ChapterContent(world.novel_id, legacy, version, f"Old text v{version}", "2026-01-01", OWNER.user_id))
     world.novel_repo.save(world.novel_repo.get(world.novel_id).publish("2026-01-01"))
+    return legacy
+
+
+class CountingChapters(InMemoryChapterRepository):
+    """Counts every write so read paths can be shown to write nothing."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.writes = 0
+
+    def save(self, chapter: Chapter) -> Chapter:
+        self.writes += 1
+        return super().save(chapter)
+
+    def initialize_versions(self, *args: object) -> bool:
+        self.writes += 1
+        return super().initialize_versions(*args)  # type: ignore[arg-type]
+
+
+def test_reads_of_a_legacy_chapter_derive_versions_without_writing(world: World) -> None:
+    counting = CountingChapters()
+    world.chapter_repo = counting
+    world.chapters = ChapterMetadataUseCases(world.novel_repo, counting, SequentialIds(), world.content, TickingClock())
+    world.drafts = ChapterContentUseCases(world.novel_repo, world.content, TickingClock(), counting)
+    legacy = _legacy_published_chapter(world)
+    counting.writes = 0
+
+    reader_view = world.drafts.get_published(READER, world.novel_id, legacy)
+    draft = world.drafts.get_draft(OWNER, world.novel_id, legacy)
+    listed = world.chapters.list_manuscript_chapters(OWNER, world.novel_id)
+
+    assert (reader_view.content.version, reader_view.content.body) == (2, "Old text v2")
+    assert (draft.body, draft.chapter.latest_version, draft.chapter.published_version, draft.chapter.word_count) == ("Old text v2", 2, 2, 3)
+    assert not listed[0].has_unpublished_changes
+    assert counting.writes == 0
+    assert counting.get(world.novel_id, legacy).needs_reconciliation
+
+
+def test_a_first_reader_access_racing_a_draft_save_keeps_the_published_text(world: World) -> None:
+    legacy = _legacy_published_chapter(world)
+    real_get_latest = world.content.get_latest
+    fired = False
+
+    def get_latest_with_concurrent_save(novel_id: NovelId, chapter_id: ChapterId) -> ChapterContent | None:
+        # The author's first autosave lands while the reader is deriving versions.
+        nonlocal fired
+        if not fired:
+            fired = True
+            real_result = real_get_latest(novel_id, chapter_id)
+            world.drafts.save_draft(OWNER, world.novel_id, legacy, SaveDraftCommand("SECRET UNPUBLISHED EDIT"))
+            assert real_result is not None and real_result.version == 2
+            return real_get_latest(novel_id, chapter_id)
+        return real_get_latest(novel_id, chapter_id)
+
+    world.content.get_latest = get_latest_with_concurrent_save  # type: ignore[method-assign]
 
     reader_view = world.drafts.get_published(READER, world.novel_id, legacy)
 
-    stored = world.chapter_repo.get(world.novel_id, legacy)
+    assert fired
     assert (reader_view.content.version, reader_view.content.body) == (2, "Old text v2")
-    assert (stored.latest_version, stored.published_version, stored.word_count) == (2, 2, 3)
-    assert stored.last_published_at == "2026-01-01"
-    assert not stored.has_unpublished_changes
-    # The next save starts a new version instead of overwriting the published one.
+    stored = world.chapter_repo.get(world.novel_id, legacy)
+    assert (stored.latest_version, stored.published_version, stored.has_unpublished_changes) == (3, 2, True)
+    assert world.drafts.get_published(READER, world.novel_id, legacy).content.body == "Old text v2"
+
+
+def test_writes_persist_legacy_versions_once_and_backfill_is_idempotent(world: World) -> None:
+    legacy = _legacy_published_chapter(world)
+    world.chapter_repo.save(Chapter(world.novel_id, ChapterId("legacy-draft"), "Draft", 2))
+    world.content.save(ChapterContent(world.novel_id, ChapterId("legacy-draft"), 1, "Draft words here", "2026-01-01", OWNER.user_id))
+
     saved = world.drafts.save_draft(OWNER, world.novel_id, legacy, SaveDraftCommand("New"))
-    assert saved.chapter.latest_version == 3
+
+    assert (saved.chapter.latest_version, saved.chapter.published_version) == (3, 2)
+    assert backfill_chapter_versions(world.chapter_repo, world.content) == 1
+    assert backfill_chapter_versions(world.chapter_repo, world.content) == 0
+    draft = world.chapter_repo.get(world.novel_id, ChapterId("legacy-draft"))
+    assert (draft.latest_version, draft.published_version, draft.word_count, draft.title) == (1, None, 3, "Draft")
+    # A conditional update never overwrites a reconciled chapter.
+    assert not world.chapter_repo.initialize_versions(world.novel_id, legacy, 9, 9, 9)
+    assert world.chapter_repo.get(world.novel_id, legacy).latest_version == 3
+
+
+@pytest.mark.parametrize(
+    ("body", "words"),
+    [
+        ("", 0),
+        ("  \n\t ", 0),
+        ("The quick brown fox", 4),
+        ("我爱你", 3),
+        ("これはペンです", 7),
+        ("ｶﾀｶﾅ", 4),
+        ("안녕하세요 세계", 7),
+        ("ආයුබෝවන් ලෝකය", 2),
+        ("Chapter 1: 世界 begins", 5),
+        ("𠀀𠀁", 2),
+    ],
+)
+def test_word_count_counts_cjk_characters_and_whitespace_separated_words(body: str, words: int) -> None:
+    assert count_words(body) == words

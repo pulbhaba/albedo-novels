@@ -13,12 +13,13 @@ from typing import Any, Iterator
 
 import pytest
 from sqlalchemy import create_engine, func, select
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import sessionmaker
 
 from albedo_novels_core.application import ValidationError
 from albedo_novels_core.domain.models import (
     Chapter,
+    ChapterContent,
     ChapterId,
     ChapterStatus,
     LibraryEntry,
@@ -62,13 +63,18 @@ def database_url(request: pytest.FixtureRequest, tmp_path) -> Iterator[str]:
 
 
 @pytest.fixture
-def sessions(database_url: str) -> Iterator[TransactionalSessions]:
+def engine(database_url: str) -> Iterator[Engine]:
     initialize_database_schema(database_url)
     engine = create_engine(database_url, connect_args={"timeout": 30} if database_url.startswith("sqlite") else {})
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def sessions(engine: Engine) -> TransactionalSessions:
     factory = TransactionalSessions(sessionmaker(bind=engine, expire_on_commit=False))
     SqlAlchemyNovelRepository(factory).save(_novel(NOVEL))
-    yield factory
-    engine.dispose()
+    return factory
 
 
 def _novel(novel_id: NovelId, author: str = "author-1", status: NovelStatus = NovelStatus.DRAFT) -> Novel:
@@ -287,3 +293,66 @@ def test_http_lifecycle_on_sql_keeps_readers_on_the_published_version(
     assert content.get_latest(NOVEL, ChapterId(first["chapterId"])) is None
     with sessions() as session:
         assert session.scalar(select(func.count()).select_from(ChapterRow)) == 0
+
+
+def test_reader_get_of_a_legacy_chapter_issues_no_writes(engine: Engine, sessions: TransactionalSessions) -> None:
+    from sqlalchemy import event
+
+    novels = SqlAlchemyNovelRepository(sessions)
+    novels.save(_novel(NOVEL, status=NovelStatus.PUBLISHED))
+    chapters = SqlAlchemyChapterRepository(sessions)
+    chapters.save(Chapter(NOVEL, ChapterId("legacy"), "Old", 1, ChapterStatus.PUBLISHED, published_at="2026-01-01"))
+    content = InMemoryContentStorage()
+    content.save(ChapterContent(NOVEL, ChapterId("legacy"), 1, "Old text", "2026-01-01", UserId("author-1")))
+    reader = HttpApplication(
+        _Authenticator(UserContext(UserId("reader-1"), frozenset({"ROLE_USER"}))),
+        build_mysql_http_strategies(sessions, content_storage=content),
+    )
+    owner = HttpApplication(
+        _Authenticator(UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}))),
+        build_mysql_http_strategies(sessions, content_storage=content),
+    )
+    statements: list[str] = []
+
+    def record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        statements.append(statement.split()[0].upper())
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        response = reader.handle(HttpRequest("GET", "/novels/novel-1/chapters/legacy"))
+        owner.handle(HttpRequest("GET", "/manuscripts/novel-1/chapters"))
+        owner.handle(HttpRequest("GET", "/manuscripts/novel-1/chapters/legacy"))
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+    assert response.status_code == 200
+    assert (response.body["version"], response.body["body"]) == (1, "Old text")
+    assert not {"UPDATE", "INSERT", "DELETE"} & set(statements)
+    assert chapters.get(NOVEL, ChapterId("legacy")).needs_reconciliation
+
+
+def test_local_startup_backfills_legacy_chapter_versions(
+    database_url: str, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from albedo_novels_infrastructure import composition
+    from albedo_novels_infrastructure.persistence.file_content_storage import FileContentStorage
+
+    initialize_database_schema(database_url)
+    engine = create_engine(database_url)
+    plain = sessionmaker(bind=engine, expire_on_commit=False)
+    SqlAlchemyNovelRepository(plain).save(_novel(NOVEL, status=NovelStatus.PUBLISHED))
+    SqlAlchemyChapterRepository(plain).save(Chapter(NOVEL, ChapterId("legacy"), "Old", 1, ChapterStatus.PUBLISHED))
+    FileContentStorage(tmp_path / "content").save(
+        ChapterContent(NOVEL, ChapterId("legacy"), 1, "Old text", "2026-01-01", UserId("author-1"))
+    )
+    monkeypatch.setenv("NOVELS_DB_URL", database_url)
+    monkeypatch.setenv("NOVELS_CHAPTER_CONTENT_DIR", str(tmp_path / "content"))
+    composition._mysql_session_factory.cache_clear()
+    try:
+        assert composition.prepare_local_database(database_url) == 1
+        assert composition.prepare_local_database(database_url) == 0
+    finally:
+        composition._mysql_session_factory.cache_clear()
+    stored = SqlAlchemyChapterRepository(plain).get(NOVEL, ChapterId("legacy"))
+    assert (stored.latest_version, stored.published_version, stored.word_count) == (1, 1, 2)
+    engine.dispose()

@@ -6,7 +6,12 @@ from functools import lru_cache
 import os
 from uuid import uuid4
 
-from albedo_novels_core.application import ChapterContentUseCases, ChapterMetadataUseCases, NovelUseCases
+from albedo_novels_core.application import (
+    ChapterContentUseCases,
+    ChapterMetadataUseCases,
+    NovelUseCases,
+    backfill_chapter_versions,
+)
 from albedo_novels_core.application.ports import ContentStoragePort
 from albedo_novels_infrastructure.aws.s3_content_storage import S3ContentStorage
 from albedo_novels_infrastructure.http.application import RequestStrategy
@@ -22,6 +27,7 @@ from albedo_novels_infrastructure.persistence.sqlalchemy import (
     SqlAlchemyNovelQueries,
     SqlAlchemyNovelRepository,
     TransactionalSessions,
+    initialize_database_schema,
 )
 
 
@@ -156,6 +162,35 @@ def build_mysql_chapter_metadata_use_cases() -> ChapterMetadataUseCases:
         clock=SystemClock(),
         uow=sessions,
     )
+
+
+def backfill_legacy_chapter_versions(
+    session_factory: SessionFactory,
+    content_storage: ContentStoragePort,
+) -> int:
+    """Persist version tracking for chapters written before migration 0006.
+
+    Idempotent: each chapter is updated only while its ``latest_version`` is
+    unset. Returns how many chapters were updated.
+    """
+    sessions = TransactionalSessions(session_factory)
+    return backfill_chapter_versions(SqlAlchemyChapterRepository(sessions), content_storage, sessions)
+
+
+def prepare_local_database(database_url: str) -> int:
+    """Local startup: apply migrations, then backfill legacy chapter versions."""
+    initialize_database_schema(database_url)
+    return backfill_legacy_chapter_versions(_mysql_session_factory(), _local_content_storage())
+
+
+def migrate_mysql_database() -> int:
+    """One-off deployment job: migrate ``NOVELS_DB_URL`` and backfill chapter versions from S3.
+
+    The Lambda runner does not migrate at cold start; run this before a
+    release that needs new migrations.
+    """
+    initialize_database_schema(configured_database_url() or DEFAULT_NOVELS_DB_URL)
+    return backfill_legacy_chapter_versions(_mysql_session_factory(), _s3_content_storage())
 
 
 @lru_cache(maxsize=1)

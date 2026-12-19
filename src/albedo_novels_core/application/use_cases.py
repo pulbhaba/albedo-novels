@@ -377,8 +377,8 @@ def _get_chapter(
     return chapter
 
 
-def _reconcile(chapters: ChapterRepository, content: ContentStoragePort | None, chapter: Chapter) -> Chapter:
-    """Fill in version tracking for chapters stored before it existed.
+def _derived_versions(content: ContentStoragePort | None, chapter: Chapter) -> Chapter:
+    """Version tracking for a chapter stored before it existed, computed without writing.
 
     The latest stored body becomes the working draft; a published chapter
     publishes that version, which is what readers were already shown.
@@ -387,15 +387,95 @@ def _reconcile(chapters: ChapterRepository, content: ContentStoragePort | None, 
         return chapter
     latest = content.get_latest(chapter.novel_id, chapter.chapter_id) if content is not None else None
     version = latest.version if latest is not None else 0
-    reconciled = replace(
+    return replace(
         chapter,
         latest_version=version,
         published_version=version if chapter.is_published else chapter.published_version,
         word_count=count_words(latest.body) if latest is not None else 0,
-        updated_at=chapter.updated_at or (latest.saved_at if latest is not None else chapter.created_at),
-        last_published_at=chapter.last_published_at or (chapter.published_at if chapter.is_published else None),
     )
-    return chapters.save(reconciled)
+
+
+def _read_view(chapters: ChapterRepository, content: ContentStoragePort | None, chapter: Chapter) -> Chapter:
+    """The chapter as read paths see it; read paths never write.
+
+    For a legacy chapter the versions are derived from content storage. A
+    writer persists the versions in a committed transaction before it stores
+    any newer body, so if a newer body was seen, the re-read row is already
+    reconciled and its stored versions win over the derived ones.
+    """
+    if not chapter.needs_reconciliation:
+        return chapter
+    derived = _derived_versions(content, chapter)
+    current = chapters.get(chapter.novel_id, chapter.chapter_id)
+    if current is not None and not current.needs_reconciliation:
+        return current
+    return derived
+
+
+def reconcile_chapter_versions(
+    chapters: ChapterRepository,
+    content: ContentStoragePort | None,
+    uow: UnitOfWork,
+    novel_id: NovelId,
+    chapter_id: ChapterId,
+) -> bool:
+    """Persist version tracking for one legacy chapter; return whether it changed.
+
+    Runs in its own transaction under the chapter row lock and re-checks after
+    locking. Only the version columns and word count are written, and only
+    while ``latest_version`` is still unset, so it never overwrites other
+    changes and is safe to repeat. Call it outside any other unit of work so
+    it commits before a newer body is stored.
+    """
+    with uow.atomic():
+        chapter = chapters.get(novel_id, chapter_id, for_update=True)
+        if chapter is None or not chapter.needs_reconciliation:
+            return False
+        derived = _derived_versions(content, chapter)
+        return chapters.initialize_versions(
+            novel_id,
+            chapter_id,
+            derived.latest_version or 0,
+            derived.published_version,
+            derived.word_count,
+        )
+
+
+def backfill_chapter_versions(
+    chapters: ChapterRepository,
+    content: ContentStoragePort | None,
+    uow: UnitOfWork | None = None,
+    batch_size: int = 100,
+) -> int:
+    """Reconcile every legacy chapter; return how many were updated. Idempotent."""
+    unit = uow if uow is not None else NoTransaction()
+    updated = 0
+    seen: set[tuple[NovelId, ChapterId]] = set()
+    while True:
+        pending = [
+            chapter
+            for chapter in chapters.list_unreconciled(batch_size)
+            if (chapter.novel_id, chapter.chapter_id) not in seen
+        ]
+        if not pending:
+            return updated
+        for chapter in pending:
+            seen.add((chapter.novel_id, chapter.chapter_id))
+            if reconcile_chapter_versions(chapters, content, unit, chapter.novel_id, chapter.chapter_id):
+                updated += 1
+
+
+def _ensure_reconciled(
+    chapters: ChapterRepository,
+    content: ContentStoragePort | None,
+    uow: UnitOfWork,
+    novel_id: NovelId,
+    chapter_id: ChapterId,
+) -> None:
+    """Before a write, persist versions of a legacy chapter in a committed transaction."""
+    chapter = _get_chapter(chapters, novel_id, chapter_id)
+    if chapter.needs_reconciliation:
+        reconcile_chapter_versions(chapters, content, uow, novel_id, chapter_id)
 
 
 def _draft_body(content: ContentStoragePort | None, chapter: Chapter) -> str:
@@ -431,7 +511,7 @@ class ChapterContentUseCases:
         chapter = self._chapters.get(novel_id, chapter_id)
         if chapter is None or not chapter.is_published:
             raise NotFoundError("Chapter was not found.")
-        chapter = _reconcile(self._chapters, self._content, chapter)
+        chapter = _read_view(self._chapters, self._content, chapter)
         version = chapter.visible_published_version
         content = self._content.get_version(novel_id, chapter_id, version) if version else None
         if content is None:
@@ -481,10 +561,11 @@ class ChapterContentUseCases:
         """
         _require_editor(user)
         _load_owned_novel(self._novels, user, novel_id)
+        assert self._chapters is not None
+        _ensure_reconciled(self._chapters, self._content, self._uow, novel_id, chapter_id)
         with self._uow.atomic():
             chapter = _get_chapter(self._chapters, novel_id, chapter_id, for_update=True)
-            assert self._chapters is not None
-            chapter = _reconcile(self._chapters, self._content, chapter)
+            chapter = _derived_versions(self._content, chapter)
             if command.base_updated_at is not None and command.base_updated_at != chapter.updated_at:
                 raise ConflictError("The chapter was changed elsewhere; reload it before saving.")
             now = self._clock.utcnow_iso()
@@ -521,7 +602,7 @@ class ChapterContentUseCases:
         _load_owned_novel(self._novels, user, novel_id)
         chapter = _get_chapter(self._chapters, novel_id, chapter_id)
         assert self._chapters is not None
-        return _reconcile(self._chapters, self._content, chapter)
+        return _read_view(self._chapters, self._content, chapter)
 
 
 class ChapterMetadataUseCases:
@@ -554,7 +635,7 @@ class ChapterMetadataUseCases:
     def list_manuscript_chapters(self, user: UserContext, novel_id: NovelId) -> list[Chapter]:
         _require_editor(user)
         _load_owned_novel(self._novels, user, novel_id)
-        return [_reconcile(self._chapters, self._content, chapter) for chapter in self._chapters.list_by_novel(novel_id)]
+        return [_read_view(self._chapters, self._content, chapter) for chapter in self._chapters.list_by_novel(novel_id)]
 
     def create_chapter(
         self,
@@ -595,9 +676,10 @@ class ChapterMetadataUseCases:
         """Change the title; titles are not versioned, so readers see it at once."""
         _require_editor(user)
         _load_owned_novel(self._novels, user, novel_id)
+        _ensure_reconciled(self._chapters, self._content, self._uow, novel_id, chapter_id)
         with self._uow.atomic():
             chapter = _get_chapter(self._chapters, novel_id, chapter_id, for_update=True)
-            chapter = _reconcile(self._chapters, self._content, chapter)
+            chapter = _derived_versions(self._content, chapter)
             return self._chapters.save(replace(chapter, title=title, updated_at=self._now()))
 
     def publish_chapter(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> Chapter:
@@ -610,12 +692,13 @@ class ChapterMetadataUseCases:
         _require_editor(user)
         _load_owned_novel(self._novels, user, novel_id)
         content = self._require_content()
+        _ensure_reconciled(self._chapters, content, self._uow, novel_id, chapter_id)
         with self._uow.atomic():
             chapter = _get_chapter(self._chapters, novel_id, chapter_id, for_update=True)
             # Reload the novel under the chapter lock so a concurrent metadata
             # edit is not overwritten with a stale copy.
             novel = _load_owned_novel(self._novels, user, novel_id)
-            chapter = _reconcile(self._chapters, content, chapter)
+            chapter = _derived_versions(content, chapter)
             if not chapter.title.strip():
                 raise ValidationError("title", "Give the chapter a title before publishing it.")
             if not _draft_body(content, chapter).strip():
@@ -633,9 +716,10 @@ class ChapterMetadataUseCases:
         """Hide a chapter from readers, keeping its content; a draft is left as is."""
         _require_editor(user)
         _load_owned_novel(self._novels, user, novel_id)
+        _ensure_reconciled(self._chapters, self._content, self._uow, novel_id, chapter_id)
         with self._uow.atomic():
             chapter = _get_chapter(self._chapters, novel_id, chapter_id, for_update=True)
-            chapter = _reconcile(self._chapters, self._content, chapter)
+            chapter = _derived_versions(self._content, chapter)
             if not chapter.is_published:
                 return chapter
             return self._chapters.save(chapter.unpublish(updated_at=self._now()))

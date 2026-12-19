@@ -558,6 +558,35 @@ class SqlAlchemyChapterRepository:
             session.execute(delete(ChapterRow).where(ChapterRow.novel_id == str(novel_id)))
             session.commit()
 
+    def initialize_versions(
+        self,
+        novel_id: NovelId,
+        chapter_id: ChapterId,
+        latest_version: int,
+        published_version: int | None,
+        word_count: int,
+    ) -> bool:
+        with self._session_factory() as session:
+            result = session.execute(
+                update(ChapterRow)
+                .where(
+                    ChapterRow.id == str(chapter_id),
+                    ChapterRow.novel_id == str(novel_id),
+                    ChapterRow.latest_version.is_(None),
+                )
+                .values(latest_version=latest_version, published_version=published_version, word_count=word_count)
+                .execution_options(synchronize_session=False)
+            )
+            session.commit()
+            return bool(result.rowcount)
+
+    def list_unreconciled(self, limit: int) -> list[Chapter]:
+        with self._session_factory() as session:
+            rows = session.scalars(
+                select(ChapterRow).where(ChapterRow.latest_version.is_(None)).order_by(ChapterRow.id.asc()).limit(limit)
+            ).all()
+            return [_chapter_from_row(row) for row in rows]
+
 
 def _lock_novel(session: Session, novel_id: NovelId) -> None:
     session.execute(select(NovelRow.id).where(NovelRow.id == str(novel_id)).with_for_update())

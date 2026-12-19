@@ -8,17 +8,20 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
 from albedo_novels_infrastructure.auth import JwtAuthenticator
-from albedo_novels_infrastructure.composition import build_local_http_strategies, configured_database_url
+from albedo_novels_infrastructure.composition import (
+    build_local_http_strategies,
+    configured_database_url,
+    prepare_local_database,
+)
 from albedo_novels_infrastructure.config import ALLOWED_HEADERS, ALLOWED_METHODS, cors_allowed_origins
 from albedo_novels_infrastructure.http import HttpApplication, HttpRequest, ROUTES, Route
-from albedo_novels_infrastructure.persistence.sqlalchemy import initialize_database_schema
 
 
 @asynccontextmanager
 async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
     database_url = configured_database_url()
     if database_url is not None:
-        initialize_database_schema(database_url)
+        prepare_local_database(database_url)
     yield
 
 
