@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 from typing import Any, Mapping
 from unittest.mock import patch
@@ -26,8 +27,9 @@ from albedo_novels_infrastructure.persistence.seeded_novel_dao import dao_test, 
 
 from albedo_novels_core.application import StaticGenreRepository
 from albedo_novels_core.domain.metadata import DEFAULT_GENRES
-from albedo_novels_infrastructure.persistence.in_memory import InMemoryNovelRepository
+from albedo_novels_infrastructure.persistence.in_memory import InMemoryCoverImageStorage, InMemoryNovelRepository
 
+from cover_http_scenarios import SCENARIOS as COVER_SCENARIOS
 from moderation_http_scenarios import SCENARIOS as MODERATION_SCENARIOS
 from reader_http_scenarios import SCENARIOS as READER_NAVIGATION_SCENARIOS
 from catalog_fixtures import (
@@ -43,7 +45,7 @@ from albedo_novels_lambda.handler import lambda_handler
 
 READER_NOVEL_FIELDS = {
     "id", "title", "authorId", "authorName", "isbn", "status", "createdAt", "updatedAt",
-    "synopsis", "coverUrl", "genres", "tags", "completionStatus",
+    "synopsis", "coverUrl", "coverImageUrl", "genres", "tags", "completionStatus",
     "publishedChapterCount", "latestChapterPublishedAt", "favoriteCount",
 }
 MANUSCRIPT_NOVEL_FIELDS = READER_NOVEL_FIELDS | {"chapterCount", "draftChapterCount", "moderation"}
@@ -62,6 +64,8 @@ def auth_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_CHAPTERS", seeded_chapters())
     monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_PROGRESS", InMemoryReadingProgressRepository())
     monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_GENRES", StaticGenreRepository(DEFAULT_GENRES))
+    monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_COVERS", InMemoryCoverImageStorage())
+    monkeypatch.delenv("NOVELS_CHAPTER_CONTENT_DIR", raising=False)
 
 
 def _event(method: str, path: str, headers: Mapping[str, str] | None = None, query: dict[str, str] | None = None, body: dict[str, object] | None = None) -> dict[str, Any]:
@@ -724,6 +728,36 @@ def _send_anonymous(method: str, path: str) -> tuple[int, Any]:
     return response["statusCode"], json.loads(response["body"])
 
 
+def _send_raw(
+    method: str,
+    path: str,
+    *,
+    data: bytes | None = None,
+    content_type: str | None = None,
+    roles: set[str] | None = None,
+    user_id: str = "user-1",
+    authenticated: bool = True,
+) -> tuple[int, dict[str, str], bytes]:
+    """Send bytes the way API Gateway does (base64); return the status, lower-cased headers, and body bytes."""
+    headers = {"authorization": "Bearer access-token"} if authenticated else {}
+    if content_type is not None:
+        headers["content-type"] = content_type
+    event = _event(method, path, headers=headers)
+    if data is not None:
+        event["body"] = base64.b64encode(data).decode("ascii")
+        event["isBase64Encoded"] = True
+    user = UserContext(UserId(user_id), frozenset(roles or {"ROLE_USER"}))
+    with patch("albedo_novels_infrastructure.auth.JwtVerifier.verify", return_value=user):
+        response = lambda_handler(event, None)
+    body = base64.b64decode(response["body"]) if response.get("isBase64Encoded") else response["body"].encode("utf-8")
+    return response["statusCode"], {key.lower(): value for key, value in response["headers"].items()}, body
+
+
+@COVER_SCENARIOS
+def test_covers(scenario) -> None:  # noqa: ANN001
+    scenario(_send, _send_raw)
+
+
 # Novel metadata, derived figures, and the catalog. The same scenarios run
 # against the FastAPI adapter in tests/test_local_app.py.
 
@@ -800,6 +834,7 @@ def test_create_manuscript_accepts_metadata_and_uses_the_pen_name_claim() -> Non
         "status": "draft",
         "synopsis": "A ledger of dragons.",
         "coverUrl": "https://covers.example/dragon.png",
+        "coverImageUrl": None,
         "genres": ["fantasy", "adventure"],
         "tags": ["slow burn", "dragons"],
         "completionStatus": "completed",
@@ -1165,3 +1200,27 @@ def test_reader_navigation_and_progress(scenario) -> None:  # noqa: ANN001
 @MODERATION_SCENARIOS
 def test_moderation(scenario) -> None:  # noqa: ANN001
     scenario(_send)
+
+
+def test_lambda_measures_the_body_before_decoding_it() -> None:
+    limit = 2 * 1024 * 1024
+    # Not valid base64 at all: the size alone rejects it, nothing is decoded.
+    oversize = {**_event("PUT", "/manuscripts/novel-001/cover"), "body": "!" * (limit * 4 // 3 + 8), "isBase64Encoded": True}
+    response = lambda_handler(oversize, None)
+    assert response["statusCode"] == 413
+    assert json.loads(response["body"]) == {
+        "error": "payload_too_large",
+        "message": f"The request body must be {limit} bytes or smaller.",
+        "field": "body",
+    }
+
+    # Exactly at the limit (with base64 padding) is not too large; it fails authentication instead.
+    at_limit = {
+        **_event("PUT", "/manuscripts/novel-001/cover"),
+        "body": base64.b64encode(b"\x00" * limit).decode("ascii"),
+        "isBase64Encoded": True,
+    }
+    assert lambda_handler(at_limit, None)["statusCode"] == 401
+
+    text = {**_event("POST", "/manuscripts"), "body": "é" * (3 * 1024 * 1024 // 2 + 1)}
+    assert lambda_handler(text, None)["statusCode"] == 413

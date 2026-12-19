@@ -37,6 +37,9 @@ CREATE TABLE IF NOT EXISTS novels (
     moderation_reason VARCHAR(500) NULL,
     moderated_by VARCHAR(255) NULL,
     moderated_at VARCHAR(64) NULL,
+    -- The uploaded cover image: SHA-256 of the stored bytes and its media type.
+    cover_image_hash VARCHAR(64) NULL,
+    cover_image_type VARCHAR(32) NULL,
     CONSTRAINT novels_status_check CHECK (status IN ('draft', 'published')),
     KEY novels_status_created_idx (status, created_at),
     KEY novels_author_created_idx (author_id, created_at),

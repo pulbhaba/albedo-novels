@@ -9,7 +9,9 @@ from albedo_novels_core.application.ports import (
     Clock,
     ChapterRepository,
     ContentStoragePort,
+    CoverImageStoragePort,
     GenreRepository,
+    ImageCodec,
     IdGenerator,
     LibraryRepository,
     NovelQueries,
@@ -24,6 +26,7 @@ from albedo_novels_core.application.catalog import (
     StaticGenreRepository,
 )
 from albedo_novels_core.domain.metadata import ValidationError
+from albedo_novels_core.application.covers import CoverFile, CoverUseCases
 from albedo_novels_core.application.use_cases import (
     ConflictError,
     CreateNovelCommand,
@@ -55,6 +58,10 @@ __all__ = [
     "ChapterRepository",
     "ConflictError",
     "ContentStoragePort",
+    "CoverFile",
+    "CoverImageStoragePort",
+    "CoverUseCases",
+    "ImageCodec",
     "CreateNovelCommand",
     "DEFAULT_LIST_LIMIT",
     "DuplicateGenreError",

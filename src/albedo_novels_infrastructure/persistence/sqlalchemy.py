@@ -36,10 +36,12 @@ from albedo_novels_core.application.errors import DuplicateGenreError, Duplicate
 from albedo_novels_core.domain.catalog import CatalogPage, CatalogQuery, CatalogSort, ModerationQuery
 from albedo_novels_core.domain.metadata import ValidationError
 from albedo_novels_core.domain.models import (
+    COVER_IMAGE_EXTENSIONS,
     Chapter,
     ChapterId,
     ChapterStatus,
     CompletionStatus,
+    CoverImage,
     Genre,
     LatestChapter,
     LibraryEntry,
@@ -92,6 +94,9 @@ class NovelRow(Base):
     moderation_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
     moderated_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
     moderated_at: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # The uploaded cover; written only by ``set_cover_image``.
+    cover_image_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    cover_image_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
 class LibraryEntryRow(Base):
@@ -273,6 +278,7 @@ class SqlAlchemyNovelRepository:
             if row is None:
                 row = NovelRow(id=str(novel.id))
                 _copy_moderation_to_row(novel.moderation, row)
+                _copy_cover_image_to_row(novel.cover_image, row)
                 session.add(row)
             _copy_novel_to_row(novel, row)
             # Flush the novel first so the child rows' foreign keys resolve.
@@ -295,6 +301,15 @@ class SqlAlchemyNovelRepository:
             if row is None:
                 return False
             _copy_moderation_to_row(moderation, row)
+            session.commit()
+            return True
+
+    def set_cover_image(self, novel_id: NovelId, cover: CoverImage | None) -> bool:
+        with self._session_factory() as session:
+            row = session.get(NovelRow, str(novel_id), with_for_update=True)
+            if row is None:
+                return False
+            _copy_cover_image_to_row(cover, row)
             session.commit()
             return True
 
@@ -966,6 +981,17 @@ def _copy_moderation_to_row(moderation: Moderation, row: NovelRow) -> None:
     row.moderated_at = moderation.at
 
 
+def _copy_cover_image_to_row(cover: CoverImage | None, row: NovelRow) -> None:
+    row.cover_image_hash = cover.hash if cover is not None else None
+    row.cover_image_type = cover.media_type if cover is not None else None
+
+
+def _cover_image_from_row(row: NovelRow) -> CoverImage | None:
+    if not row.cover_image_hash or row.cover_image_type not in COVER_IMAGE_EXTENSIONS:
+        return None
+    return CoverImage(row.cover_image_hash, row.cover_image_type)
+
+
 def _replace_classifications(session: Session, novel: Novel) -> None:
     session.execute(delete(NovelGenreRow).where(NovelGenreRow.novel_id == str(novel.id)))
     session.execute(delete(NovelTagRow).where(NovelTagRow.novel_id == str(novel.id)))
@@ -1017,4 +1043,5 @@ def _novel_from_row(row: NovelRow, genres: tuple[str, ...] = (), tags: tuple[str
             actor_id=UserId(row.moderated_by) if row.moderated_by else None,
             at=row.moderated_at,
         ),
+        cover_image=_cover_image_from_row(row),
     )

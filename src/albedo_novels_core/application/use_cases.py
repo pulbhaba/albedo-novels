@@ -14,6 +14,7 @@ from albedo_novels_core.application.ports import (
     Clock,
     ChapterRepository,
     ContentStoragePort,
+    CoverImageStoragePort,
     GenreRepository,
     IdGenerator,
     LibraryRepository,
@@ -184,9 +185,11 @@ class NovelUseCases:
         uow: UnitOfWork | None = None,
         progress: ReadingProgressRepository | None = None,
         reading: ReadingQueries | None = None,
+        covers: CoverImageStoragePort | None = None,
     ) -> None:
         self._novels = novels
         self._content = content
+        self._covers = covers
         self._uow = uow if uow is not None else NoTransaction()
         self._library = library
         self._ids = ids
@@ -252,11 +255,11 @@ class NovelUseCases:
         return self._with_stats(self._novels.save(updated))
 
     def delete_manuscript(self, user: UserContext, novel_id: NovelId) -> None:
-        """Delete an owned novel with its chapters, chapter content, and favorites.
+        """Delete an owned novel with its chapters, chapter content, cover images, and favorites.
 
-        Metadata is removed in one transaction first; content storage is
-        cleaned up afterwards, so a failure there leaves only unreachable
-        content behind.
+        Metadata is removed in one transaction first; content and cover
+        storage are cleaned up afterwards, so a failure there leaves only
+        unreachable objects behind.
         """
         _require_editor(user)
         _load_owned_novel(self._novels, user, novel_id)
@@ -269,6 +272,8 @@ class NovelUseCases:
             self._novels.delete(novel_id)
         if self._content is not None:
             self._content.delete_novel(novel_id)
+        if self._covers is not None:
+            self._covers.delete_novel(novel_id)
 
     def add_favorite(self, user: UserContext, novel_id: NovelId) -> LibraryEntry:
         _require_reader(user)

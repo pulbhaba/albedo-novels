@@ -255,7 +255,7 @@ def test_moderation_migration_leaves_every_novel_visible_and_genre_active(legacy
         with engine.begin() as connection:
             connection.exec_driver_sql("INSERT INTO novel_genres VALUES ('n-old', 'fantasy', 1)")
 
-        assert run_migrations(engine) == ["0009"]
+        assert run_migrations(engine) == ["0009", "0010"]
         _assert_matches_models(engine)
         assert "novels_moderation_state_idx" in {index["name"] for index in inspect(engine).get_indexes("novels")}
         with engine.connect() as connection:
@@ -273,5 +273,21 @@ def test_moderation_migration_leaves_every_novel_visible_and_genre_active(legacy
         novel = SqlAlchemyNovelRepository(sessions).get(NovelId("n-old"))
         assert (novel.is_taken_down, novel.genres) == (False, ("fantasy",))
         assert len(SqlAlchemyGenreRepository(sessions).list_genres()) == len(DEFAULT_GENRES)
+    finally:
+        engine.dispose()
+
+
+def test_cover_image_migration_adds_empty_cover_columns(legacy_url: str) -> None:
+    engine = create_engine(legacy_url)
+    try:
+        assert run_migrations(engine, MIGRATIONS[:9]) == ALL_VERSIONS[:9]
+        # Interrupted DDL: one column already exists; the migration is safe to run again.
+        with engine.begin() as connection:
+            connection.exec_driver_sql("ALTER TABLE novels ADD COLUMN cover_image_hash VARCHAR(64)")
+
+        assert run_migrations(engine) == ["0010"]
+        _assert_matches_models(engine)
+        sessions = sessionmaker(bind=engine, expire_on_commit=False)
+        assert SqlAlchemyNovelRepository(sessions).get(NovelId("n-old")).cover_image is None
     finally:
         engine.dispose()

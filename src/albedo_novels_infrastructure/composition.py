@@ -4,24 +4,31 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from functools import lru_cache
 import os
+from pathlib import Path
 from uuid import uuid4
 
 from albedo_novels_core.application import (
     ChapterContentUseCases,
     ChapterMetadataUseCases,
+    CoverUseCases,
     ModerationUseCases,
     NovelUseCases,
+    PortBackedNovelQueries,
     StaticGenreRepository,
     backfill_chapter_versions,
     backfill_published_word_counts,
 )
-from albedo_novels_core.application.ports import ContentStoragePort
+from albedo_novels_core.application.ports import ContentStoragePort, CoverImageStoragePort
 from albedo_novels_core.domain.metadata import DEFAULT_GENRES
 from albedo_novels_infrastructure.aws.s3_content_storage import S3ContentStorage
+from albedo_novels_infrastructure.aws.s3_cover_storage import S3CoverImageStorage
 from albedo_novels_infrastructure.http.application import RequestStrategy
 from albedo_novels_infrastructure.http.strategies import build_strategies
+from albedo_novels_infrastructure.images.pillow_codec import PillowImageCodec
 from albedo_novels_infrastructure.persistence.file_content_storage import FileContentStorage
+from albedo_novels_infrastructure.persistence.file_cover_storage import FileCoverImageStorage
 from albedo_novels_infrastructure.persistence.in_memory import (
+    InMemoryCoverImageStorage,
     InMemoryLibraryRepository,
     InMemoryReadingProgressRepository,
 )
@@ -46,6 +53,7 @@ _LOCAL_NOVELS = dao_test()
 _LOCAL_CHAPTERS = seeded_chapters()
 _LOCAL_PROGRESS = InMemoryReadingProgressRepository()
 _LOCAL_GENRES = StaticGenreRepository(DEFAULT_GENRES)
+_LOCAL_COVERS = InMemoryCoverImageStorage()
 DEFAULT_NOVELS_DB_URL = "mysql+mysqlconnector://root:test_pass@localhost:3306/novels"
 
 
@@ -66,6 +74,16 @@ def build_use_cases(content_storage: ContentStoragePort | None = None) -> NovelU
         content=content_storage if content_storage is not None else _local_content_storage(),
         progress=_LOCAL_PROGRESS,
         genres=_LOCAL_GENRES,
+        covers=_local_cover_storage(),
+    )
+
+
+def build_cover_use_cases(cover_storage: CoverImageStoragePort | None = None) -> CoverUseCases:
+    return CoverUseCases(
+        novels=_LOCAL_NOVELS,
+        covers=cover_storage if cover_storage is not None else _local_cover_storage(),
+        codec=PillowImageCodec(),
+        queries=PortBackedNovelQueries(_LOCAL_NOVELS, _LOCAL_CHAPTERS, _LOCAL_LIBRARY),
     )
 
 
@@ -109,6 +127,7 @@ def build_http_strategies(content_storage: ContentStoragePort | None = None) -> 
         build_content_use_cases(resolved_content),
         build_chapter_metadata_use_cases(resolved_content),
         build_moderation_use_cases(resolved_content),
+        build_cover_use_cases(),
     )
 
 
@@ -116,7 +135,8 @@ def build_local_http_strategies(content_storage: ContentStoragePort | None = Non
     """Use persistent MySQL metadata when configured, otherwise the in-memory adapters."""
     if configured_database_url() is not None:
         return build_mysql_http_strategies(
-            content_storage=content_storage if content_storage is not None else _local_content_storage()
+            content_storage=content_storage if content_storage is not None else _local_content_storage(),
+            cover_storage=_local_cover_storage(),
         )
     return build_http_strategies(content_storage)
 
@@ -124,6 +144,7 @@ def build_local_http_strategies(content_storage: ContentStoragePort | None = Non
 def build_mysql_http_strategies(
     session_factory: SessionFactory | None = None,
     content_storage: ContentStoragePort | None = None,
+    cover_storage: CoverImageStoragePort | None = None,
 ) -> dict[str, RequestStrategy]:
     """Build HTTP strategies with SQL-backed novel and chapter metadata."""
     # One transactional factory shared by every repository, so a use case's
@@ -135,6 +156,7 @@ def build_mysql_http_strategies(
     queries = SqlAlchemyNovelQueries(sessions)
     genres = SqlAlchemyGenreRepository(sessions)
     resolved_content = content_storage if content_storage is not None else _s3_content_storage()
+    resolved_covers = cover_storage if cover_storage is not None else _s3_cover_storage()
     return build_strategies(
         NovelUseCases(
             novels=novels,
@@ -148,6 +170,7 @@ def build_mysql_http_strategies(
             uow=sessions,
             progress=progress,
             reading=SqlAlchemyReadingQueries(sessions),
+            covers=resolved_covers,
         ),
         ChapterContentUseCases(
             novels=novels,
@@ -172,6 +195,13 @@ def build_mysql_http_strategies(
             clock=SystemClock(),
             queries=queries,
             genres=genres,
+        ),
+        CoverUseCases(
+            novels=novels,
+            covers=resolved_covers,
+            codec=PillowImageCodec(),
+            queries=queries,
+            uow=sessions,
         ),
     )
 
@@ -265,6 +295,24 @@ def _mysql_session_factory() -> SessionFactory:
 def _s3_content_storage() -> S3ContentStorage:
     """Reuse the S3 client across requests handled by the same Lambda runtime."""
     return S3ContentStorage.from_environment()
+
+
+@lru_cache(maxsize=1)
+def _s3_cover_storage() -> S3CoverImageStorage:
+    return S3CoverImageStorage.from_environment()
+
+
+def _local_cover_storage() -> CoverImageStoragePort:
+    """Covers live beside chapter content (``<content dir>/covers``), or in memory without a directory."""
+    directory = os.getenv("NOVELS_CHAPTER_CONTENT_DIR", "").strip()
+    if not directory:
+        return _LOCAL_COVERS
+    return _file_cover_storage(str(Path(directory) / "covers"))
+
+
+@lru_cache(maxsize=8)
+def _file_cover_storage(directory: str) -> FileCoverImageStorage:
+    return FileCoverImageStorage(directory)
 
 
 def _local_content_storage() -> ContentStoragePort:

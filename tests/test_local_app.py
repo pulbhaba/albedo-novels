@@ -22,8 +22,9 @@ from albedo_novels_infrastructure.persistence.seeded_novel_dao import dao_test, 
 
 from albedo_novels_core.application import StaticGenreRepository
 from albedo_novels_core.domain.metadata import DEFAULT_GENRES
-from albedo_novels_infrastructure.persistence.in_memory import InMemoryNovelRepository
+from albedo_novels_infrastructure.persistence.in_memory import InMemoryCoverImageStorage, InMemoryNovelRepository
 
+from cover_http_scenarios import SCENARIOS as COVER_SCENARIOS
 from moderation_http_scenarios import SCENARIOS as MODERATION_SCENARIOS
 from reader_http_scenarios import SCENARIOS as READER_NAVIGATION_SCENARIOS
 from catalog_fixtures import (
@@ -39,7 +40,7 @@ from albedo_novels_local import app as local_app
 
 READER_NOVEL_FIELDS = {
     "id", "title", "authorId", "authorName", "isbn", "status", "createdAt", "updatedAt",
-    "synopsis", "coverUrl", "genres", "tags", "completionStatus",
+    "synopsis", "coverUrl", "coverImageUrl", "genres", "tags", "completionStatus",
     "publishedChapterCount", "latestChapterPublishedAt", "favoriteCount",
 }
 MANUSCRIPT_NOVEL_FIELDS = READER_NOVEL_FIELDS | {"chapterCount", "draftChapterCount", "moderation"}
@@ -58,6 +59,8 @@ def auth_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_CHAPTERS", seeded_chapters())
     monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_PROGRESS", InMemoryReadingProgressRepository())
     monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_GENRES", StaticGenreRepository(DEFAULT_GENRES))
+    monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_COVERS", InMemoryCoverImageStorage())
+    monkeypatch.delenv("NOVELS_CHAPTER_CONTENT_DIR", raising=False)
 
 
 def _build_event_headers() -> dict[str, str]:
@@ -74,9 +77,9 @@ class _Response:
         return json.loads(self._body)
 
 
-def _request(method: str, path: str, *, headers: Mapping[str, str] | None = None, params: Mapping[str, object] | None = None, body: Mapping[str, object] | None = None) -> _Response:
+def _request(method: str, path: str, *, headers: Mapping[str, str] | None = None, params: Mapping[str, object] | None = None, body: Mapping[str, object] | None = None, content: bytes | None = None) -> _Response:
     query = urlencode(params or {})
-    request_body = json.dumps(body or {}).encode() if body is not None else b""
+    request_body = content if content is not None else json.dumps(body or {}).encode() if body is not None else b""
     scope = {
         "type": "http",
         "method": method,
@@ -548,6 +551,7 @@ def test_list_library_returns_only_current_users_readable_favorites(
         "updatedAt": "2026-01-12T12:15:00+00:00",
         "synopsis": "",
         "coverUrl": None,
+        "coverImageUrl": None,
         "genres": [],
         "tags": [],
         "completionStatus": "ongoing",
@@ -876,6 +880,31 @@ def _send_anonymous(method: str, path: str) -> tuple[int, Any]:
     return response.status_code, response.json()
 
 
+def _send_raw(
+    method: str,
+    path: str,
+    *,
+    data: bytes | None = None,
+    content_type: str | None = None,
+    roles: set[str] | None = None,
+    user_id: str = "user-1",
+    authenticated: bool = True,
+) -> tuple[int, dict[str, str], bytes]:
+    """Send raw bytes; return the status, lower-cased headers, and the undecoded body."""
+    headers = dict(_build_event_headers()) if authenticated else {}
+    if content_type is not None:
+        headers["content-type"] = content_type
+    user = UserContext(UserId(user_id), frozenset(roles or {"ROLE_USER"}))
+    with patch("albedo_novels_infrastructure.auth.JwtVerifier.verify", return_value=user):
+        response = _request(method, path, headers=headers, content=data)
+    return response.status_code, {key.lower(): value for key, value in response.headers.items()}, response._body
+
+
+@COVER_SCENARIOS
+def test_covers(scenario) -> None:  # noqa: ANN001
+    scenario(_send, _send_raw)
+
+
 # Novel metadata, derived figures, and the catalog. The same scenarios run
 # against the Lambda adapter in tests/test_health_handler.py.
 
@@ -952,6 +981,7 @@ def test_create_manuscript_accepts_metadata_and_uses_the_pen_name_claim() -> Non
         "status": "draft",
         "synopsis": "A ledger of dragons.",
         "coverUrl": "https://covers.example/dragon.png",
+        "coverImageUrl": None,
         "genres": ["fantasy", "adventure"],
         "tags": ["slow burn", "dragons"],
         "completionStatus": "completed",
@@ -1317,3 +1347,28 @@ def test_reader_navigation_and_progress(scenario) -> None:  # noqa: ANN001
 @MODERATION_SCENARIOS
 def test_moderation(scenario) -> None:  # noqa: ANN001
     scenario(_send)
+
+
+def test_declared_content_length_over_the_route_limit_is_rejected_without_reading_the_body() -> None:
+    # The header alone decides: the (small) body is never read.
+    response = _request(
+        "PUT",
+        "/manuscripts/novel-001/cover",
+        headers={"content-length": str(2 * 1024 * 1024 + 1), "content-type": "image/png"},
+        content=b"tiny",
+    )
+    assert response.status_code == 413
+    assert response.json() == {
+        "error": "payload_too_large",
+        "message": f"The request body must be {2 * 1024 * 1024} bytes or smaller.",
+        "field": "body",
+    }
+
+    response = _request("POST", "/manuscripts", headers={"content-length": str(3 * 1024 * 1024 + 1)}, content=b"{}")
+    assert response.status_code == 413
+
+
+def test_streamed_body_without_content_length_is_capped() -> None:
+    response = _request("GET", "/health", content=b"x" * (3 * 1024 * 1024 + 1))
+    assert (response.status_code, response.json()["error"]) == (413, "payload_too_large")
+    assert _request("GET", "/health", content=b"x" * 1024).status_code == 200

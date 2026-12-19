@@ -7,7 +7,7 @@ from typing import Any, Mapping, Protocol
 from albedo_novels_core.application.ports import Authenticator
 from albedo_novels_core.domain.models import UserContext
 from albedo_novels_infrastructure.auth import AuthenticationError
-from .routes import ROUTES, Route
+from .routes import DEFAULT_MAX_BODY_BYTES, ROUTES, Route
 
 
 DEFAULT_LIMIT = 20
@@ -22,15 +22,29 @@ class HttpRequest:
     query: Mapping[str, object] = field(default_factory=dict)
     path_params: Mapping[str, str] = field(default_factory=dict)
     body: object = None
+    # The undecoded request body, for routes that take binary content.
+    raw_body: bytes | None = None
+
+    def header(self, name: str) -> str | None:
+        """Case-insensitive header lookup."""
+        wanted = name.lower()
+        value = next((value for key, value in self.headers.items() if key.lower() == wanted), None)
+        return str(value) if value is not None else None
 
 
 @dataclass(frozen=True)
 class HttpResponse:
-    """A framework-neutral response; ``body`` is ``None`` when there is no content."""
+    """A framework-neutral response.
+
+    ``body`` is a JSON object, or ``None`` when there is no JSON content.
+    ``content`` carries a binary payload instead (``body`` is then ``None``
+    and ``headers`` name its ``Content-Type``).
+    """
 
     status_code: int
     body: dict[str, Any] | None
     headers: Mapping[str, str] = field(default_factory=dict)
+    content: bytes | None = None
 
 
 class RequestStrategy(Protocol):
@@ -91,6 +105,24 @@ class HttpApplication:
                 "path": request.path,
             },
         )
+
+
+def request_body_limit(method: str, path: str) -> int:
+    """The largest body the matched route accepts; unmatched requests get the default."""
+    route = _find_route(method, path)
+    return route.max_body_bytes if route is not None else DEFAULT_MAX_BODY_BYTES
+
+
+def payload_too_large_response(limit: int) -> HttpResponse:
+    """The 413 both adapters send before reading an oversize body."""
+    return HttpResponse(
+        413,
+        {
+            "error": "payload_too_large",
+            "message": f"The request body must be {limit} bytes or smaller.",
+            "field": "body",
+        },
+    )
 
 
 def unmatched_route_response(method: str, path: str) -> HttpResponse:

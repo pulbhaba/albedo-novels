@@ -86,6 +86,7 @@ def test_lambda_maps_api_gateway_v1_event_to_paginated_json_response() -> None:
                 "updatedAt": "2026-02-22T08:42:00+00:00",
                 "synopsis": "",
                 "coverUrl": None,
+                "coverImageUrl": None,
                 "genres": [],
                 "tags": [],
                 "completionStatus": "ongoing",

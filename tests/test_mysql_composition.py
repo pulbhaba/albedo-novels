@@ -13,7 +13,7 @@ from albedo_novels_infrastructure.composition import (
     configured_database_url,
 )
 from albedo_novels_infrastructure.http import HttpApplication, HttpRequest
-from albedo_novels_infrastructure.persistence.in_memory import InMemoryContentStorage
+from albedo_novels_infrastructure.persistence.in_memory import InMemoryContentStorage, InMemoryCoverImageStorage
 from albedo_novels_infrastructure.persistence.sqlalchemy import (
     Base,
     SqlAlchemyNovelRepository,
@@ -148,7 +148,7 @@ def test_mysql_http_composition_persists_chapters_using_sql_novel_authorization(
     )
     owner = HttpApplication(
         _Authenticator(UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}))),
-        build_mysql_http_strategies(sessions, content_storage=InMemoryContentStorage()),
+        build_mysql_http_strategies(sessions, content_storage=InMemoryContentStorage(), cover_storage=InMemoryCoverImageStorage()),
     )
 
     created = owner.handle(
@@ -160,11 +160,11 @@ def test_mysql_http_composition_persists_chapters_using_sql_novel_authorization(
     )
     listed_after_recomposition = HttpApplication(
         _Authenticator(UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}))),
-        build_mysql_http_strategies(sessions, content_storage=InMemoryContentStorage()),
+        build_mysql_http_strategies(sessions, content_storage=InMemoryContentStorage(), cover_storage=InMemoryCoverImageStorage()),
     ).handle(HttpRequest(method="GET", path="/manuscripts/persisted-novel/chapters"))
     forbidden = HttpApplication(
         _Authenticator(UserContext(UserId("reader-1"), frozenset({"ROLE_USER"}))),
-        build_mysql_http_strategies(sessions, content_storage=InMemoryContentStorage()),
+        build_mysql_http_strategies(sessions, content_storage=InMemoryContentStorage(), cover_storage=InMemoryCoverImageStorage()),
     ).handle(HttpRequest(method="GET", path="/manuscripts/persisted-novel/chapters"))
 
     assert created.status_code == 201

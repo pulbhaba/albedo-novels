@@ -31,7 +31,7 @@ from albedo_novels_core.domain.models import (
 )
 from albedo_novels_infrastructure.composition import build_mysql_http_strategies
 from albedo_novels_infrastructure.http import HttpApplication, HttpRequest
-from albedo_novels_infrastructure.persistence.in_memory import InMemoryContentStorage
+from albedo_novels_infrastructure.persistence.in_memory import InMemoryContentStorage, InMemoryCoverImageStorage
 from albedo_novels_infrastructure.persistence.sqlalchemy import (
     ChapterRow,
     LibraryEntryRow,
@@ -256,7 +256,7 @@ def test_http_lifecycle_on_sql_keeps_readers_on_the_published_version(
     sessions: TransactionalSessions, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     content = InMemoryContentStorage()
-    strategies = build_mysql_http_strategies(sessions, content_storage=content)
+    strategies = build_mysql_http_strategies(sessions, content_storage=content, cover_storage=InMemoryCoverImageStorage())
     owner = HttpApplication(_Authenticator(UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}))), strategies)
     reader = HttpApplication(_Authenticator(UserContext(UserId("reader-1"), frozenset({"ROLE_USER"}))), strategies)
     base = "/manuscripts/novel-1/chapters"
@@ -306,11 +306,11 @@ def test_reader_get_of_a_legacy_chapter_issues_no_writes(engine: Engine, session
     content.save(ChapterContent(NOVEL, ChapterId("legacy"), 1, "Old text", "2026-01-01", UserId("author-1")))
     reader = HttpApplication(
         _Authenticator(UserContext(UserId("reader-1"), frozenset({"ROLE_USER"}))),
-        build_mysql_http_strategies(sessions, content_storage=content),
+        build_mysql_http_strategies(sessions, content_storage=content, cover_storage=InMemoryCoverImageStorage()),
     )
     owner = HttpApplication(
         _Authenticator(UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}))),
-        build_mysql_http_strategies(sessions, content_storage=content),
+        build_mysql_http_strategies(sessions, content_storage=content, cover_storage=InMemoryCoverImageStorage()),
     )
     statements: list[str] = []
 
