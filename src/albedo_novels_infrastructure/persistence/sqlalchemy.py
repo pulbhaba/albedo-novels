@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 from sqlalchemy import CheckConstraint, ForeignKey, Index, String, UniqueConstraint, create_engine, delete, func, inspect, select
@@ -10,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from albedo_novels_core.application.use_cases import DuplicateIsbnError
-from albedo_novels_core.domain.models import Chapter, ChapterId, ChapterStatus, LibraryEntry, Novel, NovelId, NovelStatus, UserId
+from albedo_novels_core.domain.models import Chapter, ChapterId, ChapterStatus, LibraryEntry, Novel, NovelId, NovelStatus, UserId, normalize_isbn
 
 
 class Base(DeclarativeBase):
@@ -100,10 +101,9 @@ class SqlAlchemyNovelRepository:
         self._session_factory = session_factory
 
     def save(self, novel: Novel) -> Novel:
+        novel = replace(novel, isbn=normalize_isbn(novel.isbn))
         with self._session_factory() as session:
-            if novel.isbn is not None and session.scalar(
-                select(NovelRow.id).where(NovelRow.isbn == novel.isbn, NovelRow.id != str(novel.id)).limit(1)
-            ) is not None:
+            if self._isbn_taken(session, novel):
                 raise DuplicateIsbnError(novel.isbn)
             row = session.get(NovelRow, str(novel.id))
             if row is None:
@@ -113,12 +113,20 @@ class SqlAlchemyNovelRepository:
             try:
                 session.commit()
             except IntegrityError as error:
-                # The ISBN is the only unique column besides the primary key,
-                # which is resolved above; a concurrent writer can still win
-                # the race between the check and the commit.
+                # A concurrent writer can take the ISBN between the check and
+                # the commit. Any other constraint failure is a real error.
                 session.rollback()
-                raise DuplicateIsbnError(novel.isbn) from error
+                if self._isbn_taken(session, novel):
+                    raise DuplicateIsbnError(novel.isbn) from error
+                raise
         return novel
+
+    @staticmethod
+    def _isbn_taken(session: Session, novel: Novel) -> bool:
+        if novel.isbn is None:
+            return False
+        statement = select(NovelRow.id).where(NovelRow.isbn == novel.isbn, NovelRow.id != str(novel.id)).limit(1)
+        return session.scalar(statement) is not None
 
     def get(self, novel_id: NovelId) -> Novel | None:
         with self._session_factory() as session:

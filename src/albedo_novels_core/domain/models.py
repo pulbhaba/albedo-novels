@@ -20,6 +20,23 @@ class ChapterStatus(StrEnum):
     PUBLISHED = "published"
 
 
+def normalize_isbn(value: str | None) -> str | None:
+    """Return the canonical ISBN form used for storage and uniqueness.
+
+    Hyphens and whitespace are removed and a trailing ``x`` check digit is
+    upper-cased, so the same ISBN compares equal on every repository and
+    database collation. Blank values mean "no ISBN".
+    """
+    if value is None:
+        return None
+    compact = "".join(character for character in value if character != "-" and not character.isspace())
+    if not compact:
+        return None
+    if compact.endswith("x"):
+        compact = compact[:-1] + "X"
+    return compact
+
+
 ROLE_USER = "ROLE_USER"
 ROLE_EDITOR = "ROLE_EDITOR"
 ROLE_ADMIN = "ROLE_ADMIN"

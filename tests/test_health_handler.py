@@ -241,7 +241,7 @@ def test_update_draft_returns_updated_owned_draft() -> None:
     assert response["statusCode"] == 200
     body = json.loads(response["body"])
     assert body["title"] == "Iron Orchids"
-    assert body["isbn"] == "978-000000444"
+    assert body["isbn"] == "978000000444"
     assert body["status"] == "draft"
 
 
@@ -658,3 +658,18 @@ def test_no_content_response_has_an_empty_body() -> None:
     assert response["statusCode"] == 204
     assert response["body"] == ""
     assert "Content-Type" not in response["headers"]
+
+
+@pytest.mark.parametrize("path", ["/novels", "/unknown"])
+def test_plain_options_request_returns_no_content(path: str) -> None:
+    response = lambda_handler(_event("OPTIONS", path), None)
+
+    assert response["statusCode"] == 204
+    assert response["body"] == ""
+
+
+def test_hyphenated_isbn_duplicate_is_detected_after_normalization() -> None:
+    response = _call("POST", "/manuscripts", {"ROLE_EDITOR"}, {"title": "Copy", "isbn": "978 000 000 001"})
+
+    assert response["statusCode"] == 409
+    assert json.loads(response["body"])["error"] == "conflict"

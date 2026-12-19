@@ -13,6 +13,7 @@ from albedo_novels_core.domain.models import (
     NovelId,
     NovelStatus,
     UserId,
+    normalize_isbn,
 )
 from albedo_novels_infrastructure.persistence.in_memory import (
     InMemoryChapterRepository,
@@ -48,7 +49,7 @@ def _materialise(seed: SeededNovel) -> Novel:
         status=seed.status,
         created_at=seed.created_at,
         updated_at=seed.updated_at,
-        isbn=seed.isbn,
+        isbn=normalize_isbn(seed.isbn),
         last_modified_user_id=UserId(seed.author_id),
     )
 

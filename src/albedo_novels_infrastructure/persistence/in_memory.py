@@ -14,6 +14,7 @@ from albedo_novels_core.domain.models import (
     NovelId,
     NovelStatus,
     UserId,
+    normalize_isbn,
 )
 
 
@@ -98,9 +99,10 @@ class InMemoryNovelRepository:
 
 def ensure_unique_isbn(novel: Novel, existing: Iterable[Novel]) -> None:
     """Mirror the SQL unique ISBN constraint; novels without an ISBN never collide."""
-    if novel.isbn is None:
+    isbn = normalize_isbn(novel.isbn)
+    if isbn is None:
         return
-    if any(other.id != novel.id and other.isbn == novel.isbn for other in existing):
+    if any(other.id != novel.id and normalize_isbn(other.isbn) == isbn for other in existing):
         raise DuplicateIsbnError(novel.isbn)
 
 

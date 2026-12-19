@@ -53,6 +53,10 @@ class HttpApplication:
         self._strategies = strategies
 
     def handle(self, request: HttpRequest) -> HttpResponse:
+        if request.method.upper() == "OPTIONS":
+            # CORS preflight and plain OPTIONS requests are answered without a
+            # body; allowed-origin headers are added by each adapter.
+            return HttpResponse(204, None)
         matched = _match_route(request.method, request.path)
         if matched is None:
             return unmatched_route_response(request.method, request.path)

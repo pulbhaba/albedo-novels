@@ -217,7 +217,7 @@ def test_create_novel_returns_owned_draft() -> None:
     body = response.json()
     assert body["title"] == "A New Novel"
     assert body["authorId"] == "creator-1"
-    assert body["isbn"] == "978-000000099"
+    assert body["isbn"] == "978000000099"
     assert body["status"] == "draft"
 
 
@@ -311,7 +311,7 @@ def test_update_draft_returns_updated_owned_draft() -> None:
 
     assert response.status_code == 200
     assert response.json()["title"] == "Iron Orchids"
-    assert response.json()["isbn"] == "978-000000444"
+    assert response.json()["isbn"] == "978000000444"
     assert response.json()["status"] == "draft"
 
 
@@ -540,7 +540,7 @@ def test_list_library_returns_only_current_users_readable_favorites(
         "id": "novel-001",
         "title": "The Glass Compass",
         "authorId": "user-1",
-        "isbn": "978-000000001",
+        "isbn": "978000000001",
         "status": "published",
         "createdAt": "2026-01-04T09:30:00+00:00",
         "updatedAt": "2026-01-12T12:15:00+00:00",
@@ -816,3 +816,18 @@ def test_duplicate_isbn_returns_conflict_with_the_sql_repository(tmp_path: Path,
     assert duplicate.status_code == 409
     assert duplicate.json()["error"] == "conflict"
     assert [response.status_code for response in without_isbn] == [201, 201]
+
+
+@pytest.mark.parametrize("path", ["/novels", "/unknown"])
+def test_plain_options_request_returns_no_content(path: str) -> None:
+    response = _request("OPTIONS", path)
+
+    assert response.status_code == 204
+    assert response._body == b""
+
+
+def test_hyphenated_isbn_duplicate_is_detected_after_normalization() -> None:
+    response = _call("POST", "/manuscripts", {"ROLE_EDITOR"}, {"title": "Copy", "isbn": "978 000 000 001"})
+
+    assert response.status_code == 409
+    assert response.json()["error"] == "conflict"

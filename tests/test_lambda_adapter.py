@@ -79,7 +79,7 @@ def test_lambda_maps_api_gateway_v1_event_to_paginated_json_response() -> None:
                 "id": "novel-002",
                 "title": "A Map for Forgetting",
                 "authorId": "user-2",
-                "isbn": "978-000000002",
+                "isbn": "978000000002",
                 "status": "published",
                 "createdAt": "2026-02-18T18:05:00+00:00",
                 "updatedAt": "2026-02-22T08:42:00+00:00",

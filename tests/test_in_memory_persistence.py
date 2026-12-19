@@ -6,7 +6,7 @@ import dataclasses
 import pytest
 
 from albedo_novels_core.application import DuplicateIsbnError
-from albedo_novels_core.domain.models import Chapter, ChapterId, ChapterStatus, LibraryEntry, Novel, NovelId, NovelStatus, UserId
+from albedo_novels_core.domain.models import Chapter, ChapterId, ChapterStatus, LibraryEntry, Novel, NovelId, NovelStatus, UserId, normalize_isbn
 from albedo_novels_infrastructure.persistence.in_memory import (
     InMemoryChapterRepository,
     InMemoryLibraryRepository,
@@ -143,3 +143,30 @@ def test_seeded_published_chapters_have_unique_ids_and_content() -> None:
     for novel in published:
         latest = content.get_latest(novel.id, seeded_chapter_id(novel.id))
         assert latest is not None and latest.body
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("978-0-306-40615-7", "9780306406157"),
+        (" 0 306 40615 x ", "030640615X"),
+        ("0-306-40615-X", "030640615X"),
+        ("  ", None),
+        (None, None),
+    ],
+)
+def test_isbn_normalization(raw: str | None, expected: str | None) -> None:
+    assert normalize_isbn(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "repository_factory",
+    [InMemoryNovelRepository, lambda: SeededNovelDao(seeds=())],
+    ids=["in-memory", "seeded"],
+)
+def test_novel_repositories_compare_isbns_in_normalized_form(repository_factory) -> None:
+    repository = repository_factory()
+    repository.save(dataclasses.replace(_novel("novel-1", "2026-01-01"), isbn="030640615X"))
+
+    with pytest.raises(DuplicateIsbnError):
+        repository.save(dataclasses.replace(_novel("novel-2", "2026-01-02"), isbn="0-306-40615-x"))

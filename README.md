@@ -177,8 +177,9 @@ other writers' work.
 
 Errors use the body `{"error": "<code>", "message": "<text>"}`. Unknown paths
 return `404 not_found`; a known path with an unsupported method returns
-`405 method_not_allowed` with an `Allow` header. `204 No Content` responses have
-an empty body. Both the FastAPI and Lambda adapters return the same statuses
+`405 method_not_allowed` with an `Allow` header. `OPTIONS` requests that are not
+answered as an allowed CORS preflight return `204` without authentication.
+`204 No Content` responses have an empty body. Both the FastAPI and Lambda adapters return the same statuses
 and bodies.
 
 ### Manuscript operations
@@ -194,6 +195,8 @@ novel ID returns `404`:
 - `POST /manuscripts` validates a title and optional ISBN, creates a draft
   owned by the signed-in editor, and returns `201`. The ISBN may be absent,
   `null`, or blank (stored as `null`); any number of novels may have no ISBN.
+  ISBNs are stored without hyphens or spaces and with an upper-case `X`
+  check digit, so `0-306-40615-x` and `030640615X` are the same ISBN.
   An ISBN already used by another novel returns `409 conflict`.
 - `GET /manuscripts/{novelId}` returns manuscript metadata without requiring it
   to be publicly visible.

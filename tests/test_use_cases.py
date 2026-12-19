@@ -179,7 +179,7 @@ def test_update_draft_changes_owned_metadata_and_audit_fields() -> None:
     )
 
     assert updated.title == "A Better Draft"
-    assert updated.isbn == "978-000000111"
+    assert updated.isbn == "978000000111"
     assert updated.status is NovelStatus.DRAFT
     assert updated.updated_at == "2026-08-21T00:00:00+00:00"
     assert updated.last_modified_user_id == owner.user_id
@@ -332,3 +332,13 @@ def test_each_role_grants_only_its_own_side() -> None:
         call()
     for call in _manuscript_calls(use_cases, EDITOR_ONLY):
         call()
+
+
+def test_create_and_update_store_the_normalized_isbn() -> None:
+    use_cases, novels, _ = _use_cases(InMemoryNovelRepository([_draft()]))
+
+    created = use_cases.create_novel(EDITOR_ONLY, CreateNovelCommand("Title", EDITOR_ONLY.user_id, isbn=" 0-306-40615-x"))
+    updated = use_cases.update_draft(EDITOR_ONLY, NovelId("novel-draft"), UpdateNovelCommand(isbn="978-0-306-40615-7", update_isbn=True))
+
+    assert created.isbn == "030640615X"
+    assert updated.isbn == "9780306406157"

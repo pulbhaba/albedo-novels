@@ -23,6 +23,7 @@ from albedo_novels_core.domain.models import (
     NovelStatus,
     UserContext,
     UserId,
+    normalize_isbn,
 )
 
 
@@ -132,7 +133,7 @@ class NovelUseCases:
             status=NovelStatus.DRAFT,
             created_at=now,
             updated_at=now,
-            isbn=command.isbn,
+            isbn=normalize_isbn(command.isbn),
             last_modified_user_id=user.user_id,
         )
         return self._novels.save(novel)
@@ -145,7 +146,7 @@ class NovelUseCases:
 
         updated = novel.update_draft(
             title=command.title,
-            isbn=command.isbn if command.update_isbn else novel.isbn,
+            isbn=normalize_isbn(command.isbn) if command.update_isbn else novel.isbn,
             updated_at=self._clock.utcnow_iso(),
             last_modified_user_id=user.user_id,
         )

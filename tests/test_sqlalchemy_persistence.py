@@ -4,6 +4,7 @@ import dataclasses
 
 import pytest
 from sqlalchemy import create_engine, inspect
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from albedo_novels_core.application import DuplicateIsbnError
@@ -55,7 +56,7 @@ def test_sqlalchemy_novel_repository_round_trips_metadata_only() -> None:
         status=NovelStatus.DRAFT,
         created_at="2026-08-01T00:00:00+00:00",
         updated_at="2026-08-01T00:00:00+00:00",
-        isbn="978-000000001",
+        isbn="978000000001",
     )
 
     assert novels.save(novel) == novel
@@ -157,9 +158,17 @@ def test_sqlalchemy_novel_repository_maps_a_racing_isbn_constraint_to_conflict()
     novels, _, _ = _repositories()
     novels.save(_draft("novel-1", "978-1"))
 
-    # Simulate a concurrent writer: the pre-check sees no conflict, the commit does.
+    # Simulate a concurrent writer: the pre-check sees no conflict, the commit
+    # does, and the re-check after rollback finds the other novel.
+    original_scalar = Session.scalar
+    calls = {"count": 0}
+
+    def first_check_misses(self, *args, **kwargs):
+        calls["count"] += 1
+        return None if calls["count"] == 1 else original_scalar(self, *args, **kwargs)
+
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(Session, "scalar", lambda self, *args, **kwargs: None)
+        patch.setattr(Session, "scalar", first_check_misses)
         with pytest.raises(DuplicateIsbnError):
             novels.save(_draft("novel-2", "978-1"))
 
@@ -175,3 +184,26 @@ def test_sqlalchemy_library_repository_keeps_the_original_favorite_timestamp() -
     assert library.save(first) == first
     assert library.save(repeat) == first
     assert library.list_by_user(UserId("reader-1")) == [first]
+
+
+def test_sqlalchemy_novel_repository_does_not_report_other_integrity_errors_as_isbn_conflicts() -> None:
+    novels, _, _ = _repositories()
+    invalid = dataclasses.replace(_draft("novel-1"), title=None)
+
+    with pytest.raises(IntegrityError):
+        novels.save(invalid)
+    with pytest.raises(IntegrityError):
+        novels.save(dataclasses.replace(_draft("novel-2", "978-1"), title=None))
+
+    assert novels.count_all() == 0
+
+
+def test_sqlalchemy_novel_repository_stores_and_compares_normalized_isbns() -> None:
+    novels, _, _ = _repositories()
+
+    saved = novels.save(_draft("novel-1", " 0-306-40615-x "))
+
+    assert saved.isbn == "030640615X"
+    assert novels.get(NovelId("novel-1")).isbn == "030640615X"
+    with pytest.raises(DuplicateIsbnError):
+        novels.save(_draft("novel-2", "0 306 40615 X"))
