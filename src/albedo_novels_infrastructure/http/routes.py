@@ -22,6 +22,8 @@ ROUTES: tuple[Route, ...] = (
     Route("GET", "/genres", "list_genres", True),
     Route("GET", "/novels", "list_novels", True),
     Route("GET", "/novels/{novel_id}", "get_novel", True),
+    Route("GET", "/novels/{novel_id}/progress", "get_progress", True),
+    Route("PUT", "/novels/{novel_id}/progress", "save_progress", True),
     Route("GET", "/library", "list_library", True),
     Route("PUT", "/library/{novel_id}/favorite", "add_favorite", True),
     Route("DELETE", "/library/{novel_id}/favorite", "remove_favorite", True),

@@ -60,6 +60,8 @@ CREATE TABLE IF NOT EXISTS chapters (
     published_version INTEGER NULL,
     -- Working-draft body version; 0 = no body, NULL = not yet reconciled.
     latest_version INTEGER NULL,
+    -- Words in the published body (reader views); NULL while a draft.
+    published_word_count INTEGER NULL,
     CONSTRAINT chapters_novel_order_unique UNIQUE (novel_id, display_order),
     CONSTRAINT chapters_status_check CHECK (status IN ('draft', 'published')),
     KEY chapters_novel_status_idx (novel_id, status),
@@ -91,4 +93,19 @@ CREATE TABLE IF NOT EXISTS novel_tags (
     PRIMARY KEY (novel_id, tag),
     KEY novel_tags_tag_idx (tag),
     CONSTRAINT novel_tags_novel_fk FOREIGN KEY (novel_id) REFERENCES novels (id) ON DELETE CASCADE
+);
+
+-- One reading position per user and novel (migration 0007). position is the
+-- scroll fraction 0..1 within the chapter, NULL when not sent.
+CREATE TABLE IF NOT EXISTS reading_progress (
+    user_id VARCHAR(255) NOT NULL,
+    novel_id VARCHAR(255) NOT NULL,
+    chapter_id VARCHAR(255) NOT NULL,
+    position DOUBLE NULL,
+    updated_at VARCHAR(64) NOT NULL,
+    PRIMARY KEY (user_id, novel_id),
+    KEY reading_progress_novel_idx (novel_id),
+    KEY reading_progress_chapter_idx (chapter_id),
+    CONSTRAINT reading_progress_novel_fk FOREIGN KEY (novel_id) REFERENCES novels (id) ON DELETE CASCADE,
+    CONSTRAINT reading_progress_chapter_fk FOREIGN KEY (chapter_id) REFERENCES chapters (id) ON DELETE CASCADE
 );

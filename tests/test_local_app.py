@@ -16,12 +16,14 @@ from albedo_novels_infrastructure.composition import _mysql_session_factory
 from albedo_novels_infrastructure.persistence.in_memory import (
     InMemoryChapterRepository,
     InMemoryLibraryRepository,
+    InMemoryReadingProgressRepository,
 )
 from albedo_novels_infrastructure.persistence.seeded_novel_dao import dao_test, seeded_chapters, seeded_content
 
 from albedo_novels_core.domain.metadata import DEFAULT_GENRES
 from albedo_novels_infrastructure.persistence.in_memory import InMemoryNovelRepository
 
+from reader_http_scenarios import SCENARIOS as READER_NAVIGATION_SCENARIOS
 from catalog_fixtures import (
     CATALOG_CASES,
     INVALID_CATALOG_QUERIES,
@@ -39,6 +41,7 @@ READER_NOVEL_FIELDS = {
     "publishedChapterCount", "latestChapterPublishedAt", "favoriteCount",
 }
 MANUSCRIPT_NOVEL_FIELDS = READER_NOVEL_FIELDS | {"chapterCount", "draftChapterCount"}
+NOVEL_DETAIL_FIELDS = READER_NOVEL_FIELDS | {"inLibrary", "progress"}
 
 
 @pytest.fixture(autouse=True)
@@ -51,6 +54,7 @@ def auth_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_LIBRARY", InMemoryLibraryRepository())
     monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_CONTENT", seeded_content())
     monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_CHAPTERS", seeded_chapters())
+    monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_PROGRESS", InMemoryReadingProgressRepository())
 
 
 def _build_event_headers() -> dict[str, str]:
@@ -254,6 +258,7 @@ def test_local_app_loads_and_writes_novels_using_configured_database(
                 "novel_genres",
                 "novel_tags",
                 "novels",
+                "reading_progress",
                 "schema_migrations",
             }
         finally:
@@ -698,6 +703,7 @@ READER_ROUTES = (
     ("GET", "/library", None),
     ("PUT", "/library/novel-001/favorite", None),
     ("DELETE", "/library/novel-001/favorite", None),
+    ("PUT", "/novels/novel-001/progress", {"chapterId": "novel-001-chapter-1", "position": 0.5}),
 )
 MANUSCRIPT_ROUTES = (
     ("GET", "/manuscripts", None),
@@ -1002,7 +1008,7 @@ def test_update_after_publication_changes_metadata_and_refreshes_the_author_name
     assert (updated["status"], updated["title"], updated["authorName"]) == ("published", "The Glass Compass", "Pen Name")
     assert (updated["genres"], updated["tags"], updated["completionStatus"]) == (["mystery"], ["clues"], "hiatus")
     assert (updated["chapterCount"], updated["publishedChapterCount"], updated["draftChapterCount"]) == (1, 1, 0)
-    assert set(public) == READER_NOVEL_FIELDS
+    assert set(public) == NOVEL_DETAIL_FIELDS
     assert (public["synopsis"], public["authorName"], public["coverUrl"]) == (
         "Rewritten.", "Pen Name", "https://covers.example/compass.png",
     )
@@ -1030,7 +1036,7 @@ def test_publishing_a_chapter_derives_counts_and_bumps_the_novel_update_time(mon
     assert (after["chapterCount"], after["draftChapterCount"], after["publishedChapterCount"]) == (2, 1, 1)
     assert after["updatedAt"] > before["updatedAt"]
     assert after["latestChapterPublishedAt"] == after["updatedAt"]
-    assert set(public) == READER_NOVEL_FIELDS
+    assert set(public) == NOVEL_DETAIL_FIELDS
     assert (public["publishedChapterCount"], public["favoriteCount"]) == (1, 1)
     assert public["latestChapterPublishedAt"] == after["latestChapterPublishedAt"]
     assert all(set(item) == MANUSCRIPT_NOVEL_FIELDS for item in listed["items"])
@@ -1092,6 +1098,7 @@ MANUSCRIPT_CHAPTER_FIELDS = {
 DRAFT_FIELDS = MANUSCRIPT_CHAPTER_FIELDS | {"version", "body"}
 READER_CHAPTER_FIELDS = {
     "novelId", "chapterId", "title", "displayOrder", "version", "publishedAt", "lastPublishedAt", "wordCount", "body",
+    "novelTitle", "number", "totalPublishedChapters", "previousChapterId", "nextChapterId",
 }
 
 
@@ -1290,3 +1297,11 @@ def test_public_version_history_route_is_gone() -> None:
 
     assert status == 404
     assert body["error"] == "not_found"
+
+
+# Reader navigation and reading progress. The same scenarios run against the
+# Lambda adapter in tests/test_health_handler.py.
+
+@READER_NAVIGATION_SCENARIOS
+def test_reader_navigation_and_progress(scenario) -> None:  # noqa: ANN001
+    scenario(_send)

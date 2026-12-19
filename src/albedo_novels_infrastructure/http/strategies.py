@@ -14,6 +14,7 @@ from albedo_novels_core.application import (
     NotFoundError,
     NovelUseCases,
     SaveDraftCommand,
+    SaveProgressCommand,
     UpdateNovelCommand,
 )
 from albedo_novels_core.application.use_cases import ChapterDraft, PublishedChapter
@@ -21,9 +22,11 @@ from albedo_novels_core.domain.catalog import DEFAULT_CATALOG_SORT, MAX_CATALOG_
 from albedo_novels_core.domain.metadata import (
     ValidationError,
     parse_completion_status,
+    parse_chapter_id,
     parse_cover_url,
     parse_genre_slugs,
     parse_isbn,
+    parse_reading_position,
     parse_synopsis,
     parse_tags,
     parse_title,
@@ -35,11 +38,15 @@ from albedo_novels_core.domain.models import (
     ChapterId,
     CompletionStatus,
     Genre,
+    LatestChapter,
     LibraryEntry,
     LibraryNovel,
+    NovelDetail,
     NovelId,
     NovelStatus,
     NovelSummary,
+    ReaderChapter,
+    ReadingProgressView,
     UserContext,
     UserId,
     count_words,
@@ -138,12 +145,12 @@ class GetNovelStrategy:
     def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
         assert user is not None
         try:
-            summary = self._use_cases.get_novel(user, NovelId(_novel_id(request, path_params)))
+            detail = self._use_cases.get_novel_detail(user, NovelId(_novel_id(request, path_params)))
         except NotFoundError as error:
             return _error_response(404, "not_found", error)
         except ForbiddenError as error:
             return _error_response(403, "forbidden", error)
-        return HttpResponse(200, novel_to_dict(summary))
+        return HttpResponse(200, novel_detail_to_dict(detail))
 
 
 class GetManuscriptStrategy:
@@ -237,7 +244,7 @@ class ListChaptersStrategy:
             return _error_response(404, "not_found", error)
         except ForbiddenError as error:
             return _error_response(403, "forbidden", error)
-        return HttpResponse(200, {"items": [chapter_to_dict(item) for item in chapters]})
+        return HttpResponse(200, {"items": [reader_chapter_to_dict(item) for item in chapters]})
 
 
 Action = Callable[[HttpRequest, UserContext, Mapping[str, str]], HttpResponse]
@@ -371,6 +378,17 @@ def build_strategies(
     }
     strategies["delete_manuscript"] = UseCaseStrategy(
         lambda request, user, params: _deleted(use_cases.delete_manuscript(user, NovelId(params["novel_id"])))
+    )
+    strategies["get_progress"] = UseCaseStrategy(
+        lambda request, user, params: HttpResponse(
+            200, progress_to_dict(use_cases.get_progress(user, NovelId(params["novel_id"])))
+        )
+    )
+    strategies["save_progress"] = UseCaseStrategy(
+        lambda request, user, params: HttpResponse(
+            200,
+            progress_to_dict(use_cases.save_progress(user, NovelId(params["novel_id"]), _save_progress_command(request.body))),
+        )
     )
     strategies.update(_chapter_strategies(content_use_cases, chapter_use_cases))
     return strategies
@@ -534,17 +552,68 @@ def library_entry_to_dict(entry: LibraryEntry) -> dict[str, Any]:
 
 
 def library_novel_to_dict(item: LibraryNovel) -> dict[str, Any]:
-    return {"novel": novel_to_dict(item.summary), "favoritedAt": item.favorited_at}
+    """A library item: the reader view of the novel plus the reader's place in it."""
+    return {
+        "novel": novel_to_dict(item.summary),
+        "favoritedAt": item.favorited_at,
+        "progress": progress_to_dict(item.reading.progress),
+        "latestChapter": latest_chapter_to_dict(item.reading.latest_chapter),
+        "unreadChapterCount": item.reading.unread_chapter_count,
+    }
+
+
+def novel_detail_to_dict(detail: NovelDetail) -> dict[str, Any]:
+    """The reader view of one novel plus the caller's library membership and progress."""
+    return {
+        **novel_to_dict(detail.summary),
+        "inLibrary": detail.in_library,
+        "progress": progress_to_dict(detail.progress),
+    }
+
+
+def progress_to_dict(view: ReadingProgressView | None) -> dict[str, Any] | None:
+    if view is None:
+        return None
+    return {
+        "novelId": view.progress.novel_id,
+        "chapterId": view.progress.chapter_id,
+        "chapterNumber": view.chapter_number,
+        "position": view.progress.position,
+        "updatedAt": view.progress.updated_at,
+    }
+
+
+def latest_chapter_to_dict(chapter: LatestChapter | None) -> dict[str, Any] | None:
+    if chapter is None:
+        return None
+    return {
+        "chapterId": chapter.chapter_id,
+        "number": chapter.number,
+        "title": chapter.title,
+        "publishedAt": chapter.published_at,
+    }
 
 
 def chapter_to_dict(chapter: Chapter) -> dict[str, Any]:
-    """The reader's chapter list item."""
+    """Chapter fields shared by the reader list and the author's chapter model."""
     return {
         "novelId": chapter.novel_id,
         "chapterId": chapter.chapter_id,
         "title": chapter.title,
         "displayOrder": chapter.display_order,
         "status": chapter.status.value,
+    }
+
+
+def reader_chapter_to_dict(item: ReaderChapter) -> dict[str, Any]:
+    """The reader's chapter list item; ``number`` counts published chapters only."""
+    chapter = item.chapter
+    return {
+        **chapter_to_dict(chapter),
+        "number": item.number,
+        "publishedAt": chapter.published_at,
+        "lastPublishedAt": chapter.last_published_at,
+        "wordCount": item.word_count,
     }
 
 
@@ -573,13 +642,18 @@ def chapter_draft_to_dict(draft: ChapterDraft) -> dict[str, Any]:
 
 
 def published_chapter_to_dict(published: PublishedChapter) -> dict[str, Any]:
-    """What readers get: the published body only."""
+    """What readers get: the published body and navigation among published chapters."""
     chapter = published.chapter
     return {
         "novelId": chapter.novel_id,
+        "novelTitle": published.novel_title,
         "chapterId": chapter.chapter_id,
         "title": chapter.title,
         "displayOrder": chapter.display_order,
+        "number": published.number,
+        "totalPublishedChapters": published.total_published_chapters,
+        "previousChapterId": published.previous_chapter_id,
+        "nextChapterId": published.next_chapter_id,
         "version": published.content.version,
         "publishedAt": chapter.published_at,
         "lastPublishedAt": chapter.last_published_at,
@@ -636,6 +710,14 @@ def _save_draft_command(body: object) -> SaveDraftCommand:
         body=_chapter_body_text(fields["body"]),
         title=parse_title(fields["title"]) if "title" in fields else None,
         base_updated_at=base,
+    )
+
+
+def _save_progress_command(body: object) -> SaveProgressCommand:
+    fields = _object_body(body)
+    return SaveProgressCommand(
+        chapter_id=parse_chapter_id(fields.get("chapterId")),
+        position=parse_reading_position(fields.get("position")),
     )
 
 

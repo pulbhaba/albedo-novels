@@ -4,7 +4,11 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from typing import Sequence
 
-from albedo_novels_core.application.catalog import PortBackedNovelQueries, StaticGenreRepository
+from albedo_novels_core.application.catalog import (
+    PortBackedNovelQueries,
+    PortBackedReadingQueries,
+    StaticGenreRepository,
+)
 
 from albedo_novels_core.application.ports import (
     Clock,
@@ -15,10 +19,18 @@ from albedo_novels_core.application.ports import (
     LibraryRepository,
     NovelQueries,
     NovelRepository,
+    ReadingProgressRepository,
+    ReadingQueries,
     UnitOfWork,
 )
 from albedo_novels_core.domain.catalog import DEFAULT_CATALOG_SORT, CatalogQuery, CatalogSort
-from albedo_novels_core.domain.metadata import DEFAULT_GENRES, ValidationError, require_known_genres
+from albedo_novels_core.domain.metadata import (
+    DEFAULT_GENRES,
+    ValidationError,
+    parse_chapter_id,
+    parse_reading_position,
+    require_known_genres,
+)
 from albedo_novels_core.domain.models import (
     Chapter,
     ChapterContent,
@@ -33,11 +45,16 @@ from albedo_novels_core.domain.models import (
     NovelId,
     NovelStats,
     NovelStatus,
+    NovelDetail,
     NovelSummary,
+    ReaderChapter,
+    ReadingProgress,
+    ReadingProgressView,
     UserContext,
     UserId,
     count_words,
     normalize_isbn,
+    published_in_reading_order,
 )
 
 
@@ -131,6 +148,14 @@ class ListNovelsQuery:
 
 
 @dataclass(frozen=True)
+class SaveProgressCommand:
+    """A reading-progress update; ``position`` is a scroll fraction from 0 to 1, or ``None``."""
+
+    chapter_id: str
+    position: float | None = None
+
+
+@dataclass(frozen=True)
 class NovelListPage:
     """A single page of novel summaries plus the total count."""
 
@@ -159,6 +184,8 @@ class NovelUseCases:
         genres: GenreRepository | None = None,
         content: ContentStoragePort | None = None,
         uow: UnitOfWork | None = None,
+        progress: ReadingProgressRepository | None = None,
+        reading: ReadingQueries | None = None,
     ) -> None:
         self._novels = novels
         self._content = content
@@ -169,6 +196,8 @@ class NovelUseCases:
         self._chapters = chapters
         self._queries = queries if queries is not None else PortBackedNovelQueries(novels, chapters, library)
         self._genres = genres if genres is not None else StaticGenreRepository(DEFAULT_GENRES)
+        self._progress = progress
+        self._reading = reading if reading is not None else PortBackedReadingQueries(chapters, progress)
 
     def list_genres(self, user: UserContext) -> list[Genre]:
         """Any signed-in caller may read the allowed genres."""
@@ -233,6 +262,8 @@ class NovelUseCases:
         _require_editor(user)
         _load_owned_novel(self._novels, user, novel_id)
         with self._uow.atomic():
+            if self._progress is not None:
+                self._progress.delete_by_novel(novel_id)
             if self._chapters is not None:
                 self._chapters.delete_by_novel(novel_id)
             self._library.delete_by_novel(novel_id)
@@ -262,16 +293,26 @@ class NovelUseCases:
         """Return this user's publicly readable favorites in repository order.
 
         Library rows can outlive a novel or lose public visibility, so those
-        rows are intentionally omitted from the view.
+        rows are intentionally omitted from the view. Each item carries the
+        reader's progress, the latest chapter, and the unread count, loaded
+        for the whole library at once.
         """
         _require_reader(user)
         entries = self._library.list_by_user(user.user_id)
         summaries = self._queries.summaries([entry.novel_id for entry in entries])
+        visible = [
+            (entry, summaries[entry.novel_id])
+            for entry in entries
+            if entry.novel_id in summaries and summaries[entry.novel_id].is_publicly_visible
+        ]
+        states = self._reading.reading_states(user.user_id, [entry.novel_id for entry, _ in visible])
         items: list[LibraryNovel] = []
-        for entry in entries:
-            summary = summaries.get(entry.novel_id)
-            if summary is not None and summary.is_publicly_visible:
+        for entry, summary in visible:
+            state = states.get(entry.novel_id)
+            if state is None:
                 items.append(LibraryNovel(summary=summary, favorited_at=entry.created_at))
+            else:
+                items.append(LibraryNovel(summary=summary, favorited_at=entry.created_at, reading=state))
         return items
 
     def list_novels(self, user: UserContext, query: ListNovelsQuery) -> NovelListPage:
@@ -295,6 +336,60 @@ class NovelUseCases:
 
     def get_novel(self, user: UserContext, novel_id: NovelId) -> NovelSummary:
         _require_reader(user)
+        return self._visible_summary(novel_id)
+
+    def get_novel_detail(self, user: UserContext, novel_id: NovelId) -> NovelDetail:
+        """The reader view of a novel plus whether the caller favorited it and their progress."""
+        summary = self.get_novel(user, novel_id)
+        state = self._reading.reading_states(user.user_id, [novel_id]).get(novel_id)
+        return NovelDetail(
+            summary=summary,
+            in_library=self._library.contains(user.user_id, novel_id),
+            progress=state.progress if state is not None else None,
+        )
+
+    def save_progress(self, user: UserContext, novel_id: NovelId, command: SaveProgressCommand) -> ReadingProgressView:
+        """Record where the reader is: a published chapter of a visible novel.
+
+        This is the only reader operation that writes progress; it replaces
+        the previous position in the novel (last write wins).
+        """
+        _require_reader(user)
+        chapter_id = ChapterId(parse_chapter_id(command.chapter_id))
+        position = parse_reading_position(command.position)
+        self._visible_summary(novel_id)
+        chapter = self._chapters.get(novel_id, chapter_id) if self._chapters is not None else None
+        if chapter is None or not chapter.is_published:
+            raise NotFoundError("Chapter was not found.")
+        if self._progress is None:
+            raise RuntimeError("Reading progress storage is not configured.")
+        self._progress.save(ReadingProgress(
+            user_id=user.user_id,
+            novel_id=novel_id,
+            chapter_id=chapter_id,
+            position=position,
+            updated_at=self._clock.utcnow_iso(),
+        ))
+        return self._progress_view(user, novel_id)
+
+    def get_progress(self, user: UserContext, novel_id: NovelId) -> ReadingProgressView:
+        """The reader's progress in a visible novel.
+
+        Progress pointing at a chapter that is no longer published reads as
+        no progress (``NotFoundError``); it comes back if the chapter is
+        published again.
+        """
+        _require_reader(user)
+        self._visible_summary(novel_id)
+        return self._progress_view(user, novel_id)
+
+    def _progress_view(self, user: UserContext, novel_id: NovelId) -> ReadingProgressView:
+        state = self._reading.reading_states(user.user_id, [novel_id]).get(novel_id)
+        if state is None or state.progress is None:
+            raise NotFoundError("Reading progress was not found.")
+        return state.progress
+
+    def _visible_summary(self, novel_id: NovelId) -> NovelSummary:
         summary = self._queries.summaries([novel_id]).get(novel_id)
         if summary is None or not summary.is_publicly_visible:
             raise NotFoundError("Novel was not found.")
@@ -359,10 +454,19 @@ class ChapterDraft:
 
 @dataclass(frozen=True)
 class PublishedChapter:
-    """What readers get: chapter metadata plus the published body version."""
+    """What readers get: chapter metadata, the published body, and navigation.
+
+    ``number`` is the chapter's 1-based position among the published
+    chapters; the neighbours are the adjacent published chapters.
+    """
 
     chapter: Chapter
     content: ChapterContent
+    number: int = 1
+    total_published_chapters: int = 1
+    previous_chapter_id: ChapterId | None = None
+    next_chapter_id: ChapterId | None = None
+    novel_title: str = ""
 
 
 def _get_chapter(
@@ -478,6 +582,49 @@ def _ensure_reconciled(
         reconcile_chapter_versions(chapters, content, uow, novel_id, chapter_id)
 
 
+def _published_body_word_count(content: ContentStoragePort | None, chapter: Chapter) -> int:
+    """Count the words of the version readers see, read from content storage."""
+    version = chapter.visible_published_version
+    stored = content.get_version(chapter.novel_id, chapter.chapter_id, version) if content is not None and version else None
+    return count_words(stored.body) if stored is not None else 0
+
+
+def _published_word_count(chapters: ChapterRepository, content: ContentStoragePort | None, chapter: Chapter) -> int:
+    """The published body's word count; derived without writing when not yet stored."""
+    if chapter.published_word_count is not None:
+        return chapter.published_word_count
+    return _published_body_word_count(content, _read_view(chapters, content, chapter))
+
+
+def backfill_published_word_counts(
+    chapters: ChapterRepository,
+    content: ContentStoragePort | None,
+    batch_size: int = 100,
+) -> int:
+    """Store the published word count of published chapters that lack it; return how many. Idempotent.
+
+    Run after :func:`backfill_chapter_versions` so every chapter has its
+    published version. Each write is a conditional update of that column only.
+    """
+    updated = 0
+    seen: set[tuple[NovelId, ChapterId]] = set()
+    while True:
+        pending = [
+            chapter
+            for chapter in chapters.list_missing_published_word_count(batch_size)
+            if (chapter.novel_id, chapter.chapter_id) not in seen
+        ]
+        if not pending:
+            return updated
+        for chapter in pending:
+            seen.add((chapter.novel_id, chapter.chapter_id))
+            if chapter.needs_reconciliation:
+                continue
+            words = _published_body_word_count(content, chapter)
+            if chapters.initialize_published_word_count(chapter.novel_id, chapter.chapter_id, words):
+                updated += 1
+
+
 def _draft_body(content: ContentStoragePort | None, chapter: Chapter) -> str:
     if not chapter.latest_version or content is None:
         return ""
@@ -516,7 +663,20 @@ class ChapterContentUseCases:
         content = self._content.get_version(novel_id, chapter_id, version) if version else None
         if content is None:
             raise NotFoundError("Chapter content was not found.")
-        return PublishedChapter(chapter, content)
+        published = [item.chapter_id for item in published_in_reading_order(self._chapters.list_by_novel(novel_id))]
+        if chapter_id not in published:
+            # Unpublished or deleted while this request was running.
+            raise NotFoundError("Chapter was not found.")
+        index = published.index(chapter_id)
+        return PublishedChapter(
+            chapter,
+            content,
+            number=index + 1,
+            total_published_chapters=len(published),
+            previous_chapter_id=published[index - 1] if index > 0 else None,
+            next_chapter_id=published[index + 1] if index + 1 < len(published) else None,
+            novel_title=novel.title,
+        )
 
     def get_draft(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> ChapterDraft:
         """The working draft; a chapter without a saved body has an empty one."""
@@ -616,6 +776,7 @@ class ChapterMetadataUseCases:
         content: ContentStoragePort | None = None,
         clock: Clock | None = None,
         uow: UnitOfWork | None = None,
+        progress: ReadingProgressRepository | None = None,
     ) -> None:
         self._novels = novels
         self._chapters = chapters
@@ -623,14 +784,19 @@ class ChapterMetadataUseCases:
         self._content = content
         self._clock = clock
         self._uow = uow if uow is not None else NoTransaction()
+        self._progress = progress
 
-    def list_chapters(self, user: UserContext, novel_id: NovelId) -> list[Chapter]:
+    def list_chapters(self, user: UserContext, novel_id: NovelId) -> list[ReaderChapter]:
+        """The published chapters in reading order, numbered from 1; drafts take no number."""
         _require_reader(user)
         novel = self._load_novel(novel_id)
-        chapters = self._chapters.list_by_novel(novel_id)
-        if novel.status != NovelStatus.PUBLISHED or not any(chapter.is_published for chapter in chapters):
+        published = published_in_reading_order(self._chapters.list_by_novel(novel_id))
+        if novel.status != NovelStatus.PUBLISHED or not published:
             raise NotFoundError("Novel was not found.")
-        return [chapter for chapter in chapters if chapter.is_published]
+        return [
+            ReaderChapter(chapter, number, _published_word_count(self._chapters, self._content, chapter))
+            for number, chapter in enumerate(published, start=1)
+        ]
 
     def list_manuscript_chapters(self, user: UserContext, novel_id: NovelId) -> list[Chapter]:
         _require_editor(user)
@@ -701,7 +867,8 @@ class ChapterMetadataUseCases:
             chapter = _derived_versions(content, chapter)
             if not chapter.title.strip():
                 raise ValidationError("title", "Give the chapter a title before publishing it.")
-            if not _draft_body(content, chapter).strip():
+            body = _draft_body(content, chapter)
+            if not body.strip():
                 raise ValidationError("body", "Write the chapter before publishing it.")
             if chapter.is_published and not chapter.has_unpublished_changes:
                 return chapter
@@ -710,7 +877,7 @@ class ChapterMetadataUseCases:
                 self._novels.save(novel.publish(updated_at=now, last_modified_user_id=user.user_id))
             else:
                 self._novels.save(novel.touch(updated_at=now, last_modified_user_id=user.user_id))
-            return self._chapters.save(chapter.publish(published_at=now))
+            return self._chapters.save(chapter.publish(published_at=now, word_count=count_words(body)))
 
     def unpublish_chapter(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> Chapter:
         """Hide a chapter from readers, keeping its content; a draft is left as is."""
@@ -725,11 +892,14 @@ class ChapterMetadataUseCases:
             return self._chapters.save(chapter.unpublish(updated_at=self._now()))
 
     def delete_chapter(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> None:
-        """Delete a chapter and its content versions; later chapters move up."""
+        """Delete a chapter, readers' progress on it, and its content versions; later chapters move up."""
         _require_editor(user)
         _load_owned_novel(self._novels, user, novel_id)
         _get_chapter(self._chapters, novel_id, chapter_id)
-        self._chapters.delete(novel_id, chapter_id)
+        with self._uow.atomic():
+            if self._progress is not None:
+                self._progress.delete_by_chapter(novel_id, chapter_id)
+            self._chapters.delete(novel_id, chapter_id)
         if self._content is not None:
             self._content.delete_chapter(novel_id, chapter_id)
 

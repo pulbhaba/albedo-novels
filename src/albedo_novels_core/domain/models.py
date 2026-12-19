@@ -4,7 +4,7 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 import re
 import unicodedata
-from typing import Any, Mapping, NewType
+from typing import Any, Iterable, Mapping, NewType
 
 
 NovelId = NewType("NovelId", str)
@@ -195,11 +195,77 @@ class LibraryEntry:
 
 
 @dataclass(frozen=True)
+class ReadingProgress:
+    """Where one reader left off in one novel, as stored.
+
+    ``position`` is the scroll fraction (0 to 1) within the chapter, or
+    ``None`` when the client did not send one.
+    """
+
+    user_id: UserId
+    novel_id: NovelId
+    chapter_id: "ChapterId"
+    position: float | None
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class ReadingProgressView:
+    """Stored progress whose chapter is currently published, with its chapter number."""
+
+    progress: ReadingProgress
+    chapter_number: int
+
+
+@dataclass(frozen=True)
+class LatestChapter:
+    """The last published chapter of a novel in reading order."""
+
+    chapter_id: "ChapterId"
+    number: int
+    title: str
+    published_at: str | None
+
+
+@dataclass(frozen=True)
+class ReadingState:
+    """One reader's place in one novel relative to its published chapters.
+
+    Progress that points at a chapter which is not published (unpublished
+    since) is reported as no progress.
+    """
+
+    published_chapter_count: int = 0
+    latest_chapter: LatestChapter | None = None
+    progress: ReadingProgressView | None = None
+
+    @property
+    def unread_chapter_count(self) -> int:
+        """Published chapters after the progress chapter, or all of them without progress."""
+        read = self.progress.chapter_number if self.progress is not None else 0
+        return max(self.published_chapter_count - read, 0)
+
+
+@dataclass(frozen=True)
 class LibraryNovel:
     """A readable novel together with the user's favorite metadata."""
 
     summary: NovelSummary
     favorited_at: str
+    reading: ReadingState = field(default_factory=ReadingState)
+
+    @property
+    def novel(self) -> Novel:
+        return self.summary.novel
+
+
+@dataclass(frozen=True)
+class NovelDetail:
+    """The reader view of one novel for the signed-in caller."""
+
+    summary: NovelSummary
+    in_library: bool = False
+    progress: ReadingProgressView | None = None
 
     @property
     def novel(self) -> Novel:
@@ -299,6 +365,11 @@ class Chapter:
     it only while ``status`` is published. ``latest_version`` is ``None`` for
     rows written before versions were tracked, until they are reconciled with
     content storage.
+
+    ``word_count`` counts the working draft (author views);
+    ``published_word_count`` counts the published body (reader views). It is
+    set on every publication, cleared on unpublish, and ``None`` for a
+    published chapter stored before it was tracked, until it is backfilled.
     """
 
     novel_id: NovelId
@@ -313,6 +384,7 @@ class Chapter:
     word_count: int = 0
     published_version: int | None = None
     latest_version: int | None = None
+    published_word_count: int | None = None
 
     @property
     def is_published(self) -> bool:
@@ -341,15 +413,45 @@ class Chapter:
         """
         return not self.latest_version or self.latest_version == self.published_version
 
-    def publish(self, published_at: str | None = None) -> "Chapter":
-        """Publish the working draft; ``publishedAt`` keeps the first publication."""
+    def publish(self, published_at: str | None = None, word_count: int | None = None) -> "Chapter":
+        """Publish the working draft; ``publishedAt`` keeps the first publication.
+
+        ``word_count`` is the published body's count; it defaults to the
+        working draft's, which is the body being published.
+        """
         return replace(
             self,
             status=ChapterStatus.PUBLISHED,
             published_at=self.published_at or published_at,
             last_published_at=published_at,
             published_version=self.latest_version or 0,
+            published_word_count=self.word_count if word_count is None else word_count,
         )
 
     def unpublish(self, updated_at: str) -> "Chapter":
-        return replace(self, status=ChapterStatus.DRAFT, updated_at=updated_at)
+        return replace(self, status=ChapterStatus.DRAFT, updated_at=updated_at, published_word_count=None)
+
+
+@dataclass(frozen=True)
+class ReaderChapter:
+    """A published chapter with its 1-based number among the published chapters.
+
+    ``word_count`` counts the published body, never unpublished edits.
+    """
+
+    chapter: Chapter
+    number: int
+    word_count: int = 0
+
+    @property
+    def chapter_id(self) -> ChapterId:
+        return self.chapter.chapter_id
+
+
+def published_in_reading_order(chapters: Iterable[Chapter]) -> list[Chapter]:
+    """The published chapters in reading order: ``display_order``, then ID.
+
+    Drafts never take a number, so the n-th item is chapter number n.
+    """
+    published = (chapter for chapter in chapters if chapter.is_published)
+    return sorted(published, key=lambda chapter: (chapter.display_order, chapter.chapter_id))

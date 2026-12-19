@@ -10,11 +10,13 @@ from typing import Any
 
 from sqlalchemy import (
     CheckConstraint,
+    Double,
     ForeignKey,
     Index,
     String,
     Text,
     UniqueConstraint,
+    and_,
     case,
     create_engine,
     delete,
@@ -26,7 +28,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import IntegrityError, OperationalError
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, aliased, mapped_column
 
 from albedo_novels_core.application.use_cases import DuplicateIsbnError
 from albedo_novels_core.domain.catalog import CatalogPage, CatalogQuery, CatalogSort
@@ -37,12 +39,16 @@ from albedo_novels_core.domain.models import (
     ChapterStatus,
     CompletionStatus,
     Genre,
+    LatestChapter,
     LibraryEntry,
     Novel,
     NovelId,
     NovelStats,
     NovelStatus,
     NovelSummary,
+    ReadingProgress,
+    ReadingProgressView,
+    ReadingState,
     UserId,
     normalize_isbn,
 )
@@ -107,6 +113,24 @@ class ChapterRow(Base):
     # NULL marks a row written before versions were tracked; the use cases
     # reconcile it with content storage on first access.
     latest_version: Mapped[int | None] = mapped_column(nullable=True)
+    # Words in the published body; NULL while a draft and for published rows
+    # stored before it was tracked, until they are backfilled.
+    published_word_count: Mapped[int | None] = mapped_column(nullable=True)
+
+
+class ReadingProgressRow(Base):
+    """One reader's position in one novel; removed with its novel or chapter."""
+
+    __tablename__ = "reading_progress"
+    __table_args__ = (
+        Index("reading_progress_novel_idx", "novel_id"),
+        Index("reading_progress_chapter_idx", "chapter_id"),
+    )
+    user_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    novel_id: Mapped[str] = mapped_column(ForeignKey("novels.id", ondelete="CASCADE"), primary_key=True)
+    chapter_id: Mapped[str] = mapped_column(ForeignKey("chapters.id", ondelete="CASCADE"), nullable=False)
+    position: Mapped[float | None] = mapped_column(Double, nullable=True)
+    updated_at: Mapped[str] = mapped_column(String(64), nullable=False)
 
 
 class GenreRow(Base):
@@ -285,7 +309,8 @@ class SqlAlchemyNovelRepository:
         foreign-key enforcement (SQLite does not enforce it by default).
         """
         with self._session_factory() as session:
-            for table in (ChapterRow, LibraryEntryRow, NovelGenreRow, NovelTagRow):
+            # Progress first: it references chapters as well as the novel.
+            for table in (ReadingProgressRow, ChapterRow, LibraryEntryRow, NovelGenreRow, NovelTagRow):
                 session.execute(delete(table).where(table.novel_id == str(novel_id)))
             session.execute(delete(NovelRow).where(NovelRow.id == str(novel_id)))
             session.commit()
@@ -464,6 +489,148 @@ class SqlAlchemyLibraryRepository:
             session.execute(delete(LibraryEntryRow).where(LibraryEntryRow.novel_id == str(novel_id)))
             session.commit()
 
+    def contains(self, user_id: UserId, novel_id: NovelId) -> bool:
+        with self._session_factory() as session:
+            statement = select(LibraryEntryRow.novel_id).where(
+                LibraryEntryRow.user_id == str(user_id), LibraryEntryRow.novel_id == str(novel_id)
+            )
+            return session.scalar(statement) is not None
+
+
+# Attempts at writing progress when a concurrent first write of the same
+# user and novel inserts the row in between.
+PROGRESS_SAVE_ATTEMPTS = 2
+
+
+class SqlAlchemyReadingProgressRepository:
+    def __init__(self, session_factory: SessionFactory) -> None:
+        self._session_factory = session_factory
+
+    def save(self, progress: ReadingProgress) -> ReadingProgress:
+        key = (str(progress.user_id), str(progress.novel_id))
+        for attempt in range(1, PROGRESS_SAVE_ATTEMPTS + 1):
+            with self._session_factory() as session:
+                try:
+                    row = session.get(ReadingProgressRow, key)
+                    if row is None:
+                        row = ReadingProgressRow(user_id=key[0], novel_id=key[1])
+                        session.add(row)
+                    row.chapter_id = str(progress.chapter_id)
+                    row.position = progress.position
+                    row.updated_at = progress.updated_at
+                    session.commit()
+                    return progress
+                except IntegrityError:
+                    session.rollback()
+                    if attempt == PROGRESS_SAVE_ATTEMPTS:
+                        raise
+        raise AssertionError("unreachable")
+
+    def get(self, user_id: UserId, novel_id: NovelId) -> ReadingProgress | None:
+        with self._session_factory() as session:
+            row = session.get(ReadingProgressRow, (str(user_id), str(novel_id)))
+            return _progress_from_row(row) if row is not None else None
+
+    def delete_by_novel(self, novel_id: NovelId) -> None:
+        with self._session_factory() as session:
+            session.execute(delete(ReadingProgressRow).where(ReadingProgressRow.novel_id == str(novel_id)))
+            session.commit()
+
+    def delete_by_chapter(self, novel_id: NovelId, chapter_id: ChapterId) -> None:
+        with self._session_factory() as session:
+            session.execute(
+                delete(ReadingProgressRow).where(
+                    ReadingProgressRow.novel_id == str(novel_id), ReadingProgressRow.chapter_id == str(chapter_id)
+                )
+            )
+            session.commit()
+
+
+def _progress_from_row(row: ReadingProgressRow) -> ReadingProgress:
+    return ReadingProgress(
+        user_id=UserId(row.user_id),
+        novel_id=NovelId(row.novel_id),
+        chapter_id=ChapterId(row.chapter_id),
+        position=float(row.position) if row.position is not None else None,
+        updated_at=row.updated_at,
+    )
+
+
+class SqlAlchemyReadingQueries:
+    """Reading states for many novels with two aggregate queries, regardless of count.
+
+    One query finds each novel's published chapter count and last published
+    chapter; the other loads the reader's progress joined to its chapter
+    (only while it is published) with the chapter number from a correlated
+    count of the published chapters up to it.
+    """
+
+    def __init__(self, session_factory: SessionFactory) -> None:
+        self._session_factory = session_factory
+
+    def reading_states(self, user_id: UserId, novel_ids: Sequence[NovelId]) -> dict[NovelId, ReadingState]:
+        ids = list(dict.fromkeys(str(novel_id) for novel_id in novel_ids))
+        if not ids:
+            return {}
+        published = ChapterRow.status == ChapterStatus.PUBLISHED.value
+        figures = (
+            select(
+                ChapterRow.novel_id.label("novel_id"),
+                func.count().label("published"),
+                func.max(ChapterRow.display_order).label("last_order"),
+            )
+            .where(published, ChapterRow.novel_id.in_(ids))
+            .group_by(ChapterRow.novel_id)
+            .subquery("published_figures")
+        )
+        latest_statement = select(
+            figures.c.novel_id, figures.c.published, ChapterRow.id, ChapterRow.title, ChapterRow.published_at
+        ).join(
+            ChapterRow,
+            and_(ChapterRow.novel_id == figures.c.novel_id, ChapterRow.display_order == figures.c.last_order),
+        )
+        current = aliased(ChapterRow, name="current_chapter")
+        earlier = aliased(ChapterRow, name="earlier_chapter")
+        number = (
+            select(func.count())
+            .select_from(earlier)
+            .where(
+                earlier.novel_id == current.novel_id,
+                earlier.status == ChapterStatus.PUBLISHED.value,
+                earlier.display_order <= current.display_order,
+            )
+            .correlate(current)
+            .scalar_subquery()
+        )
+        progress_statement = (
+            select(ReadingProgressRow, number.label("number"))
+            .join(
+                current,
+                and_(
+                    current.id == ReadingProgressRow.chapter_id,
+                    current.novel_id == ReadingProgressRow.novel_id,
+                    current.status == ChapterStatus.PUBLISHED.value,
+                ),
+            )
+            .where(ReadingProgressRow.user_id == str(user_id), ReadingProgressRow.novel_id.in_(ids))
+        )
+        with self._session_factory() as session:
+            latest = {
+                row.novel_id: (int(row.published), LatestChapter(ChapterId(row.id), int(row.published), row.title, row.published_at))
+                for row in session.execute(latest_statement)
+            }
+            progress = {
+                row[0].novel_id: ReadingProgressView(_progress_from_row(row[0]), int(row.number))
+                for row in session.execute(progress_statement)
+            }
+        states: dict[NovelId, ReadingState] = {}
+        for novel_id in ids:
+            count, chapter = latest.get(novel_id, (0, None))
+            states[NovelId(novel_id)] = ReadingState(
+                published_chapter_count=count, latest_chapter=chapter, progress=progress.get(novel_id)
+            )
+        return states
+
 
 # Attempts at appending a chapter when a concurrent writer takes the same
 # display order or the database reports a transient lock conflict.
@@ -587,6 +754,32 @@ class SqlAlchemyChapterRepository:
             ).all()
             return [_chapter_from_row(row) for row in rows]
 
+    def initialize_published_word_count(self, novel_id: NovelId, chapter_id: ChapterId, word_count: int) -> bool:
+        with self._session_factory() as session:
+            result = session.execute(
+                update(ChapterRow)
+                .where(
+                    ChapterRow.id == str(chapter_id),
+                    ChapterRow.novel_id == str(novel_id),
+                    ChapterRow.status == ChapterStatus.PUBLISHED.value,
+                    ChapterRow.published_word_count.is_(None),
+                )
+                .values(published_word_count=word_count)
+                .execution_options(synchronize_session=False)
+            )
+            session.commit()
+            return bool(result.rowcount)
+
+    def list_missing_published_word_count(self, limit: int) -> list[Chapter]:
+        with self._session_factory() as session:
+            rows = session.scalars(
+                select(ChapterRow)
+                .where(ChapterRow.status == ChapterStatus.PUBLISHED.value, ChapterRow.published_word_count.is_(None))
+                .order_by(ChapterRow.id.asc())
+                .limit(limit)
+            ).all()
+            return [_chapter_from_row(row) for row in rows]
+
 
 def _lock_novel(session: Session, novel_id: NovelId) -> None:
     session.execute(select(NovelRow.id).where(NovelRow.id == str(novel_id)).with_for_update())
@@ -637,6 +830,7 @@ def _copy_chapter_to_row(chapter: Chapter, row: ChapterRow) -> None:
     row.word_count = chapter.word_count
     row.published_version = chapter.published_version
     row.latest_version = chapter.latest_version
+    row.published_word_count = chapter.published_word_count
 
 
 def _chapter_from_row(row: ChapterRow) -> Chapter:
@@ -653,6 +847,7 @@ def _chapter_from_row(row: ChapterRow) -> Chapter:
         word_count=int(row.word_count or 0),
         published_version=row.published_version,
         latest_version=row.latest_version,
+        published_word_count=row.published_word_count,
     )
 
 

@@ -32,7 +32,7 @@ def test_schema_creates_only_the_service_owned_tables() -> None:
     Base.metadata.create_all(engine)
 
     assert set(inspect(engine).get_table_names()) == {
-        "novels", "library_entries", "chapters", "genres", "novel_genres", "novel_tags",
+        "novels", "library_entries", "chapters", "genres", "novel_genres", "novel_tags", "reading_progress",
     }
     assert {column["name"] for column in inspect(engine).get_columns("novels")} == {
         "id", "title", "author_id", "status", "created_at", "updated_at", "isbn", "last_modified_user_id",
@@ -43,7 +43,7 @@ def test_schema_creates_only_the_service_owned_tables() -> None:
     }
     assert {column["name"] for column in inspect(engine).get_columns("chapters")} == {
         "id", "novel_id", "title", "display_order", "status", "published_at", "created_at", "updated_at",
-        "last_published_at", "word_count", "published_version", "latest_version",
+        "last_published_at", "word_count", "published_version", "latest_version", "published_word_count",
     }
     assert NovelRow.__table__.c.status.nullable is False
     assert LibraryEntryRow.__table__.c.novel_id.foreign_keys

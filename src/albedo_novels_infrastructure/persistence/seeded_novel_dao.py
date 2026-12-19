@@ -116,6 +116,7 @@ def seeded_chapters() -> InMemoryChapterRepository:
             word_count=count_words(_seed_body(seed)),
             published_version=1,
             latest_version=1,
+            published_word_count=count_words(_seed_body(seed)),
         )
         for seed in DEFAULT_SEED
         if seed.status == NovelStatus.PUBLISHED

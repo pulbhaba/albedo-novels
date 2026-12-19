@@ -20,6 +20,7 @@ import logging
 from sqlalchemy import (
     CheckConstraint,
     Column,
+    Double,
     ForeignKey,
     Index,
     Integer,
@@ -291,6 +292,43 @@ def _0006_chapter_lifecycle(connection: Connection) -> None:
     )
 
 
+def _0007_reading_progress(connection: Connection) -> None:
+    """One reading position per user and novel, removed with its novel or chapter."""
+    metadata = MetaData()
+    Table("novels", metadata, Column("id", String(255), primary_key=True))
+    Table("chapters", metadata, Column("id", String(255), primary_key=True))
+    Table(
+        "reading_progress",
+        metadata,
+        Column("user_id", String(255), primary_key=True),
+        Column("novel_id", String(255), ForeignKey("novels.id", ondelete="CASCADE"), primary_key=True),
+        Column("chapter_id", String(255), ForeignKey("chapters.id", ondelete="CASCADE"), nullable=False),
+        Column("position", Double, nullable=True),
+        Column("updated_at", String(64), nullable=False),
+        Index("reading_progress_novel_idx", "novel_id"),
+        Index("reading_progress_chapter_idx", "chapter_id"),
+    )
+    metadata.tables["reading_progress"].create(connection, checkfirst=True)
+    _create_index_if_missing(connection, "reading_progress", "reading_progress_novel_idx", "novel_id")
+    _create_index_if_missing(connection, "reading_progress", "reading_progress_chapter_idx", "chapter_id")
+
+
+def _0008_published_word_count(connection: Connection) -> None:
+    """The published body's word count, so reader views never count unpublished edits.
+
+    A published chapter without pending changes publishes its working draft,
+    so its draft count is exact. Other published chapters (pending changes or
+    versions not yet reconciled) stay NULL: their published body lives in
+    content storage, and the service backfills them after migrating.
+    """
+    _add_column_if_missing(connection, "chapters", "published_word_count", "INTEGER")
+    connection.exec_driver_sql(
+        "UPDATE chapters SET published_word_count = word_count "
+        "WHERE status = 'published' AND published_word_count IS NULL "
+        "AND latest_version IS NOT NULL AND latest_version = published_version"
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration("0001", "baseline novels, library entries, and chapters", _0001_baseline),
     Migration("0002", "chapter publication status", _0002_chapter_status),
@@ -298,4 +336,6 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration("0004", "genres and tags", _0004_genres_and_tags),
     Migration("0005", "normalize stored ISBNs", _0005_normalize_isbns),
     Migration("0006", "chapter timestamps, word count, and version tracking", _0006_chapter_lifecycle),
+    Migration("0007", "reading progress", _0007_reading_progress),
+    Migration("0008", "published chapter word count", _0008_published_word_count),
 )
