@@ -266,33 +266,25 @@ novel ID returns `404`:
   containing it returns `400` with `field` `status`. A body without any
   updatable field returns `400` with `field` `body`; an ISBN used by another
   novel returns `409`. The author name is refreshed from the token.
-- `GET` and `POST /manuscripts/{novelId}/chapters` list and create chapter
-  metadata. New chapters are drafts in display order and all manuscript
-  chapters are returned, including unpublished ones.
-- `GET`, `PUT`, and `GET .../versions` under
-  `/manuscripts/{novelId}/chapters/{chapterId}` read and version saved chapter
-  content.
-- `POST /manuscripts/{novelId}/chapters/{chapterId}/publish` publishes that
-  chapter for its author.
+- `DELETE /manuscripts/{novelId}` deletes the novel with its chapters, their
+  content versions, its genres and tags, and every reader's favorite of it;
+  `204` with no body.
+- The chapter routes under `/manuscripts/{novelId}/chapters` are described in
+  [Chapter lifecycle](#chapter-lifecycle).
 
 There is no whole-novel publish route. The public `/novels` API is read-only.
 
 ### Publishing workflow
 
-Publication is immediate and happens per chapter. Editors create a manuscript and its draft chapters, save chapter content, then publish
-the chapter from its chapter record. Publishing requires content to exist and
-returns `409` for an empty or already-published chapter. A chapter is a
-one-way `draft` → `published` transition; callers without `ROLE_EDITOR`
-receive `403` and other authors receive `404`.
-
+Publication happens per chapter; see [Chapter lifecycle](#chapter-lifecycle).
 The first published chapter also changes its novel to `published`, which makes
-the book eligible for the common catalog. Later chapters publish independently.
-Every chapter publication records the chapter's publication time and bumps the
-novel's `updatedAt`, which drives the catalog's default `updated` order.
-The API does not expose submission, review, approval, rejection, or scheduled
-publication states. Frontend clients place the publish action on the draft
-chapter card, refresh the chapter and parent book after success, and present
-`403` and `409` as authorization and stale-state errors respectively.
+the book eligible for the common catalog. A book stays visible to readers while
+it has at least one published chapter; unpublishing or deleting its last
+published chapter hides it again (the novel `status` stays `published`). Every
+chapter publication, including publishing changes, bumps the novel's
+`updatedAt`, which drives the catalog's default `updated` order. The API does
+not expose submission, review, approval, rejection, or scheduled publication
+states.
 
 The library routes require `ROLE_USER`. `PUT /library/{novelId}/favorite` adds a visible
 published book to the current user's library. Repeating the request is idempotent and
@@ -305,52 +297,123 @@ The authenticated `DELETE /library/{novelId}/favorite` endpoint removes the
 favorite for the current user and returns `204 No Content`; repeating the
 request is safe and returns the same response.
 
-### Chapter metadata and content
+### Chapter lifecycle
 
-Chapter navigation metadata is stored separately from chapter bodies. The
-authenticated public `GET /novels/{novelId}/chapters` endpoint returns
-`{"items":[{"novelId":"...","chapterId":"...","title":"...","displayOrder":1,"status":"draft"}]}`
-in ascending display order. It returns only published chapters when the parent
-book is visible; readers never receive a draft chapter or a book that contains
-only drafts.
+A chapter has a **working draft** that only its author sees and, once
+published, a **published version** that readers see. Saving never changes
+what readers see; publishing does.
 
-The `POST /manuscripts/{novelId}/chapters` endpoint (author with `ROLE_EDITOR`)
-accepts `{"title":"..."}` and returns the created draft chapter with `201`;
-chapter IDs are stable and can be passed to the manuscript content routes.
-Titles must be non-empty strings of at most 255 characters. Hidden public
-books and chapters return `404`; manuscript operations return `403` without
-`ROLE_EDITOR` and `404` for another author's novel, and invalid titles return
-`400`.
+The chapter **title** has one source of truth: the chapter metadata. It is not
+versioned. It changes through `PATCH` or through `title` in the draft `PUT`,
+and readers see a new title at once. Only the body is versioned.
 
-Chapter bodies are kept behind a separate content storage port so they do not
-become part of the chapter metadata model. Tests and direct local runs without
-`NOVELS_CHAPTER_CONTENT_DIR` use in-memory storage. The Compose local runner uses
-versioned JSON files under the configured directory, backed by the
-`novels-chapter-content` named volume. The Lambda composition stores immutable
-versions in S3. These adapters support the same authenticated routes:
+Bodies are stored as numbered versions. Saves coalesce so autosave does not
+grow the history: while the latest version is unpublished, a save overwrites
+it in place (same `version`, new `updatedAt`). A save starts a new version
+only when there is no stored body yet or the latest version has been
+published. Published versions are never changed. A save whose body equals the
+stored draft writes no content (so re-saving a published chapter unchanged
+does not create pending changes).
 
-- `GET /novels/{novelId}/chapters/{chapterId}` returns the latest version,
-  including its `body`, only for a published chapter of a public book.
-- `GET /novels/{novelId}/chapters/{chapterId}/versions` returns version
-  metadata, newest first.
-- `GET /manuscripts/{novelId}/chapters/{chapterId}` returns the latest
-  manuscript version for the novel's author.
-- `PUT /manuscripts/{novelId}/chapters/{chapterId}` with `{"body": "..."}`
-  creates the next immutable version and returns it.
-- `GET /manuscripts/{novelId}/chapters/{chapterId}/versions` returns manuscript
-  version metadata, newest first.
+#### Chapter model (author view)
 
-Published chapter content is readable by any `ROLE_USER` reader when its book
-is visible; draft content is readable only by its author through the
-manuscript path. Readers receive `404` for draft chapters and chapters of
-hidden books. S3 uses keys shaped like
-`novels/{novelId}/chapters/{chapterId}/versions/{version}.json`. Each object
-stores the body and author/timestamp metadata; the API response is unchanged.
-The Lambda role needs `s3:PutObject` and `s3:GetObject` on
-`arn:aws:s3:::BUCKET/novels/*`, plus `s3:ListBucket` on the bucket, restricted
-to the `novels/*` prefix. No delete permission is required. If the bucket uses
-a customer-managed KMS key, grant the Lambda role `kms:GenerateDataKey` for
-writes and `kms:Decrypt` for reads, scoped to that key.
+Returned by the manuscript chapter routes.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `novelId`, `chapterId` | string | Stable IDs |
+| `title` | string | 1–255 characters; default `"Untitled chapter"` |
+| `displayOrder` | integer | Position, contiguous from 1 |
+| `status` | `"draft"` or `"published"` | Whether readers can open the chapter |
+| `createdAt`, `updatedAt` | ISO-8601 string | `updatedAt` moves on every draft save, rename, publish, and unpublish (not on reorder) |
+| `publishedAt` | ISO-8601 string or `null` | First publication; kept after unpublishing |
+| `lastPublishedAt` | ISO-8601 string or `null` | Most recent publication (including publishing changes) |
+| `wordCount` | integer | Whitespace-separated words in the working draft |
+| `hasUnpublishedChanges` | boolean | `true` when the chapter is published and the draft differs from the published version |
+| `publishedVersion` | integer or `null` | Version readers see; `null` while the chapter is a draft |
+| `latestVersion` | integer | Working-draft version; `0` means no stored body (empty draft) |
+
+The working draft (`GET`/`PUT .../chapters/{chapterId}`) is the chapter model
+plus `version` (= `latestVersion`) and `body`.
+
+#### Manuscript chapter routes
+
+All require `ROLE_EDITOR` (`403` otherwise) and act only on the caller's own
+novels; another author's novel or an unknown chapter returns `404`. Invalid
+input returns `400 {"error":"validation_error","message":"...","field":"..."}`.
+
+| Route | Request | Success |
+| --- | --- | --- |
+| `GET /manuscripts/{novelId}/chapters` | – | `200 {"items":[chapter model…]}` in display order, drafts included |
+| `POST /manuscripts/{novelId}/chapters` | optional `{"title"?: string, "body"?: string}`; no body allowed | `201` chapter model, appended at the end; `body` may be empty |
+| `PUT /manuscripts/{novelId}/chapters/order` | `{"chapterIds": [string…]}` | `200 {"items":[chapter model…]}` in the new order |
+| `GET /manuscripts/{novelId}/chapters/{chapterId}` | – | `200` working draft; a new chapter has `"body":""`, `"version":0` |
+| `PUT /manuscripts/{novelId}/chapters/{chapterId}` | `{"body": string, "title"?: string, "baseUpdatedAt"?: string}` | `200` working draft |
+| `PATCH /manuscripts/{novelId}/chapters/{chapterId}` | `{"title": string}` | `200` chapter model |
+| `DELETE /manuscripts/{novelId}/chapters/{chapterId}` | – | `204`, no body |
+| `GET /manuscripts/{novelId}/chapters/{chapterId}/versions` | – | `200 {"items":[{"novelId","chapterId","version","createdAt","updatedAt","createdBy"}…]}`, newest first |
+| `POST /manuscripts/{novelId}/chapters/{chapterId}/publish` | – | `200` chapter model |
+| `POST /manuscripts/{novelId}/chapters/{chapterId}/unpublish` | – | `200` chapter model |
+
+- **Create:** `title` must be a non-empty string (`field: title`); `body` must
+  be a string of at most 500000 characters (`field: body`). Display orders are
+  assigned safely when chapters are created concurrently.
+- **Save draft (`PUT`):** `body` is required and may be `""`; send the whole
+  body on every save. `title`, when present, renames the chapter. A
+  non-object body, a missing or non-string `body`, or an over-long body return
+  `field: body`; an empty `title` returns `field: title`. `baseUpdatedAt` is
+  optional: send the `updatedAt` from the last loaded or saved draft, and a
+  save that is stale (the chapter changed since, for example in another tab)
+  returns `409 conflict` without saving. A non-string `baseUpdatedAt` returns
+  `field: baseUpdatedAt`.
+- **Publish:** publishes the working draft. The title and the body must be
+  non-blank (`400` with `field: title` or `field: body`). On a published
+  chapter with `hasUnpublishedChanges`, this publishes the changes ("Publish
+  changes"). With nothing pending it is a no-op returning `200`. Sets
+  `publishedAt` on the first publication and `lastPublishedAt` every time; the
+  chapter and novel updates are written in one transaction.
+- **Unpublish:** sets `status` to `draft` and `publishedVersion` to `null`;
+  the content and history are kept and readers get `404`. Unpublishing a draft
+  is a no-op returning `200`. Editing after unpublishing starts a new version,
+  so the previously published text stays intact.
+- **Reorder:** `chapterIds` must list every chapter of the novel exactly once
+  (`400` with `field: chapterIds` for missing, extra, unknown, or duplicate
+  IDs, or a non-list). The new order is applied atomically.
+- **Delete:** removes the chapter and all its content versions; later
+  chapters move up so `displayOrder` stays contiguous.
+
+#### Reader routes
+
+Require `ROLE_USER`.
+
+- `GET /novels/{novelId}/chapters` returns
+  `{"items":[{"novelId","chapterId","title","displayOrder","status"}…]}` with
+  only published chapters, in display order, when the book is visible
+  (otherwise `404`).
+- `GET /novels/{novelId}/chapters/{chapterId}` returns the published version
+  only: `{"novelId","chapterId","title","displayOrder","version","publishedAt",
+  "lastPublishedAt","wordCount","body"}`. Draft chapters, unpublished edits,
+  and chapters of hidden books are never returned (`404`).
+
+Version history is available only to the author (the public
+`/novels/{novelId}/chapters/{chapterId}/versions` route was removed).
+
+#### Storage
+
+Chapter metadata is stored separately from chapter bodies. Tests and direct
+local runs without `NOVELS_CHAPTER_CONTENT_DIR` use in-memory storage. The
+Compose local runner stores versioned JSON files under the configured
+directory, backed by the `novels-chapter-content` named volume; the Lambda
+composition stores them in S3 under
+`novels/{novelId}/chapters/{chapterId}/versions/{version}.json`. Each version
+stores the body and its author and timestamps (`createdAt`, `updatedAt`).
+Saving an unpublished draft version replaces its file or object in place.
+The Lambda role needs `s3:PutObject`, `s3:GetObject`, and `s3:DeleteObject`
+(chapter and novel deletion) on `arn:aws:s3:::BUCKET/novels/*`, plus
+`s3:ListBucket` on the bucket, restricted to the `novels/*` prefix. If the
+bucket uses a customer-managed KMS key, grant the Lambda role
+`kms:GenerateDataKey` for writes and `kms:Decrypt` for reads, scoped to that
+key.
 
 ## SQLAlchemy persistence
 
@@ -359,7 +422,8 @@ the title, author ID and name, publication and completion status, ISBN,
 synopsis, cover URL, timestamps, and last modifier; `novel_genres` and
 `novel_tags` hold the ordered genre slugs and tags; `genres` holds the allowed
 genres; the `chapters` table holds chapter IDs, titles, display order,
-publication status, and publication time. Chapter bodies and cover images
+publication status and times, word count, and the latest and published body
+versions. Chapter bodies and cover images
 belong in resource/content storage. The resulting schema is documented in
 `src/albedo_novels_infrastructure/persistence/schema.sql`.
 The baseline ER model and its auth-owned `users` boundary are documented in
@@ -385,6 +449,13 @@ edited; schema changes add a new migration.
 | `0003` | Add novel `synopsis`, `cover_url`, `completion_status` (default `ongoing`), and `author_name` (backfilled from `author_id`); add `chapters.published_at`, backfilled for published chapters from the novel's `updated_at` |
 | `0004` | Create `genres` (seeded with the default list), `novel_genres`, and `novel_tags` |
 | `0005` | Normalize stored ISBNs; when two novels normalize to the same ISBN, the oldest (`created_at`, then ID) keeps it and the others are set to `null` with a logged warning |
+| `0006` | Add chapter `created_at` (backfilled from the novel's `created_at`), `updated_at` (backfilled from `published_at`, else the novel's `updated_at`), `last_published_at` (backfilled from `published_at` for published chapters), `word_count` (default `0`), `published_version`, and `latest_version` |
+
+Migration `0006` cannot read chapter bodies, which live in content storage, so
+it leaves `latest_version` `NULL` for existing chapters. The service reconciles
+such a chapter on first access: `latest_version` becomes the latest stored
+version (or `0`), a published chapter gets `published_version` equal to it
+(what readers were already shown), and `word_count` is computed.
 
 The Lambda runner does not migrate at cold start; apply migrations to a
 deployed database (for example by calling `initialize_database_schema()` from
