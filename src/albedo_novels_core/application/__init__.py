@@ -14,9 +14,15 @@ from albedo_novels_core.application.ports import (
     LibraryRepository,
     NovelQueries,
     NovelRepository,
+    ReadingProgressRepository,
+    ReadingQueries,
     UnitOfWork,
 )
-from albedo_novels_core.application.catalog import PortBackedNovelQueries, StaticGenreRepository
+from albedo_novels_core.application.catalog import (
+    PortBackedNovelQueries,
+    PortBackedReadingQueries,
+    StaticGenreRepository,
+)
 from albedo_novels_core.domain.metadata import ValidationError
 from albedo_novels_core.application.use_cases import (
     ConflictError,
@@ -34,6 +40,7 @@ from albedo_novels_core.application.use_cases import (
     ChapterMetadataUseCases,
     NoTransaction,
     SaveDraftCommand,
+    SaveProgressCommand,
     backfill_chapter_versions,
     reconcile_chapter_versions,
 )
@@ -57,6 +64,9 @@ __all__ = [
     "NovelQueries",
     "NovelRepository",
     "PortBackedNovelQueries",
+    "PortBackedReadingQueries",
+    "ReadingProgressRepository",
+    "ReadingQueries",
     "StaticGenreRepository",
     "ValidationError",
     "NovelUseCases",
@@ -66,6 +76,7 @@ __all__ = [
     "UpdateNovelCommand",
     "NoTransaction",
     "SaveDraftCommand",
+    "SaveProgressCommand",
     "backfill_chapter_versions",
     "reconcile_chapter_versions",
 ]

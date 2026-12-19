@@ -8,9 +8,27 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 
-from albedo_novels_core.application.ports import ChapterRepository, LibraryRepository, NovelRepository
+from albedo_novels_core.application.ports import (
+    ChapterRepository,
+    LibraryRepository,
+    NovelRepository,
+    ReadingProgressRepository,
+)
 from albedo_novels_core.domain.catalog import CatalogPage, CatalogQuery, matches_catalog_query, sort_catalog
-from albedo_novels_core.domain.models import Genre, Novel, NovelId, NovelStats, NovelSummary
+from albedo_novels_core.domain.models import (
+    Chapter,
+    Genre,
+    LatestChapter,
+    Novel,
+    NovelId,
+    NovelStats,
+    NovelSummary,
+    ReadingProgress,
+    ReadingProgressView,
+    ReadingState,
+    UserId,
+    published_in_reading_order,
+)
 
 
 class PortBackedNovelQueries:
@@ -51,6 +69,43 @@ class PortBackedNovelQueries:
                 favorite_count=self._library.count_by_novel(novel.id),
             ),
         )
+
+
+class PortBackedReadingQueries:
+    """Reading states from the chapter and progress ports, one novel at a time.
+
+    The reference semantics for :class:`ReadingQueries`; SQL deployments use
+    aggregate queries instead.
+    """
+
+    def __init__(self, chapters: ChapterRepository | None, progress: ReadingProgressRepository | None) -> None:
+        self._chapters = chapters
+        self._progress = progress
+
+    def reading_states(self, user_id: UserId, novel_ids: Sequence[NovelId]) -> dict[NovelId, ReadingState]:
+        states: dict[NovelId, ReadingState] = {}
+        for novel_id in dict.fromkeys(novel_ids):
+            chapters = self._chapters.list_by_novel(novel_id) if self._chapters is not None else []
+            stored = self._progress.get(user_id, novel_id) if self._progress is not None else None
+            states[novel_id] = reading_state(published_in_reading_order(chapters), stored)
+        return states
+
+
+def reading_state(published: Sequence[Chapter], stored: ReadingProgress | None) -> ReadingState:
+    """Place stored progress among a novel's published chapters in reading order."""
+    latest = None
+    if published:
+        last = published[-1]
+        latest = LatestChapter(last.chapter_id, len(published), last.title, last.published_at)
+    view = None
+    if stored is not None:
+        number = next(
+            (index for index, chapter in enumerate(published, start=1) if chapter.chapter_id == stored.chapter_id),
+            None,
+        )
+        if number is not None:
+            view = ReadingProgressView(stored, number)
+    return ReadingState(published_chapter_count=len(published), latest_chapter=latest, progress=view)
 
 
 class StaticGenreRepository:

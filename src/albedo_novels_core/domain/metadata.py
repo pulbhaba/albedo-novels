@@ -155,6 +155,27 @@ def parse_completion_status(value: object, field: str = "completionStatus") -> C
         raise ValidationError(field, f"{field} must be one of: {allowed}.") from None
 
 
+MAX_CHAPTER_ID_LENGTH = 255
+
+
+def parse_chapter_id(value: object, field: str = "chapterId") -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError(field, f"{field} is required and must be a non-empty string.")
+    if len(value) > MAX_CHAPTER_ID_LENGTH:
+        raise ValidationError(field, f"{field} must be {MAX_CHAPTER_ID_LENGTH} characters or fewer.")
+    return value
+
+
+def parse_reading_position(value: object, field: str = "position") -> float | None:
+    """A scroll fraction within a chapter: a number from 0 to 1, or ``None``."""
+    if value is None:
+        return None
+    # bool is an int subclass; NaN fails every comparison, so the range check rejects it.
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+        raise ValidationError(field, f"{field} must be a number from 0 to 1, or null.")
+    return float(value)
+
+
 def _dedupe(values) -> tuple[str, ...]:
     seen: dict[str, None] = {}
     for value in values:

@@ -22,6 +22,8 @@ from albedo_novels_core.domain.models import (
     Novel,
     NovelId,
     NovelSummary,
+    ReadingProgress,
+    ReadingState,
     UserId,
 )
 
@@ -154,6 +156,35 @@ class LibraryRepository(Protocol):
 
     def delete_by_novel(self, novel_id: NovelId) -> None:
         """Remove every user's favorite of one novel."""
+
+    def contains(self, user_id: UserId, novel_id: NovelId) -> bool:
+        """Whether one user has favorited one novel."""
+
+
+class ReadingProgressRepository(Protocol):
+    """One reading position per user and novel."""
+
+    def save(self, progress: ReadingProgress) -> ReadingProgress:
+        """Insert or replace the user's progress in the novel (last write wins)."""
+
+    def get(self, user_id: UserId, novel_id: NovelId) -> ReadingProgress | None:
+        ...
+
+    def delete_by_novel(self, novel_id: NovelId) -> None:
+        """Remove every user's progress in one novel."""
+
+    def delete_by_chapter(self, novel_id: NovelId, chapter_id: ChapterId) -> None:
+        """Remove every user's progress that points at one chapter."""
+
+
+class ReadingQueries(Protocol):
+    """Read side: one reader's place in novels relative to their published chapters."""
+
+    def reading_states(self, user_id: UserId, novel_ids: Sequence[NovelId]) -> dict[NovelId, ReadingState]:
+        """Return a state for every novel among ``novel_ids`` (empty for unknown novels).
+
+        Implementations must not issue a query per novel.
+        """
 
 
 class NovelQueries(Protocol):

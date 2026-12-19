@@ -20,6 +20,7 @@ import logging
 from sqlalchemy import (
     CheckConstraint,
     Column,
+    Double,
     ForeignKey,
     Index,
     Integer,
@@ -291,6 +292,27 @@ def _0006_chapter_lifecycle(connection: Connection) -> None:
     )
 
 
+def _0007_reading_progress(connection: Connection) -> None:
+    """One reading position per user and novel, removed with its novel or chapter."""
+    metadata = MetaData()
+    Table("novels", metadata, Column("id", String(255), primary_key=True))
+    Table("chapters", metadata, Column("id", String(255), primary_key=True))
+    Table(
+        "reading_progress",
+        metadata,
+        Column("user_id", String(255), primary_key=True),
+        Column("novel_id", String(255), ForeignKey("novels.id", ondelete="CASCADE"), primary_key=True),
+        Column("chapter_id", String(255), ForeignKey("chapters.id", ondelete="CASCADE"), nullable=False),
+        Column("position", Double, nullable=True),
+        Column("updated_at", String(64), nullable=False),
+        Index("reading_progress_novel_idx", "novel_id"),
+        Index("reading_progress_chapter_idx", "chapter_id"),
+    )
+    metadata.tables["reading_progress"].create(connection, checkfirst=True)
+    _create_index_if_missing(connection, "reading_progress", "reading_progress_novel_idx", "novel_id")
+    _create_index_if_missing(connection, "reading_progress", "reading_progress_chapter_idx", "chapter_id")
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration("0001", "baseline novels, library entries, and chapters", _0001_baseline),
     Migration("0002", "chapter publication status", _0002_chapter_status),
@@ -298,4 +320,5 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration("0004", "genres and tags", _0004_genres_and_tags),
     Migration("0005", "normalize stored ISBNs", _0005_normalize_isbns),
     Migration("0006", "chapter timestamps, word count, and version tracking", _0006_chapter_lifecycle),
+    Migration("0007", "reading progress", _0007_reading_progress),
 )

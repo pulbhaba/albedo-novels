@@ -9,15 +9,18 @@ from albedo_novels_infrastructure.persistence.sqlalchemy import (
     NovelGenreRow,
     NovelRow,
     NovelTagRow,
+    ReadingProgressRow,
     SqlAlchemyChapterRepository,
     SqlAlchemyGenreRepository,
     SqlAlchemyLibraryRepository,
     SqlAlchemyNovelQueries,
     SqlAlchemyNovelRepository,
+    SqlAlchemyReadingProgressRepository,
+    SqlAlchemyReadingQueries,
     TransactionalSessions,
 )
 from albedo_novels_infrastructure.persistence.in_memory import (
-    InMemoryChapterRepository, InMemoryLibraryRepository, InMemoryNovelRepository,
+    InMemoryChapterRepository, InMemoryLibraryRepository, InMemoryNovelRepository, InMemoryReadingProgressRepository,
 )
 
 __all__ = [
@@ -34,6 +37,10 @@ __all__ = [
     "InMemoryChapterRepository",
     "InMemoryLibraryRepository",
     "InMemoryNovelRepository",
+    "InMemoryReadingProgressRepository",
+    "ReadingProgressRow",
+    "SqlAlchemyReadingProgressRepository",
+    "SqlAlchemyReadingQueries",
     "LibraryEntryRow",
     "NovelRow",
     "SqlAlchemyLibraryRepository",

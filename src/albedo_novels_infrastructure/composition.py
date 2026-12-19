@@ -17,7 +17,10 @@ from albedo_novels_infrastructure.aws.s3_content_storage import S3ContentStorage
 from albedo_novels_infrastructure.http.application import RequestStrategy
 from albedo_novels_infrastructure.http.strategies import build_strategies
 from albedo_novels_infrastructure.persistence.file_content_storage import FileContentStorage
-from albedo_novels_infrastructure.persistence.in_memory import InMemoryLibraryRepository
+from albedo_novels_infrastructure.persistence.in_memory import (
+    InMemoryLibraryRepository,
+    InMemoryReadingProgressRepository,
+)
 from albedo_novels_infrastructure.persistence.seeded_novel_dao import dao_test, seeded_chapters, seeded_content
 from albedo_novels_infrastructure.persistence.sqlalchemy import (
     SessionFactory,
@@ -26,6 +29,8 @@ from albedo_novels_infrastructure.persistence.sqlalchemy import (
     SqlAlchemyLibraryRepository,
     SqlAlchemyNovelQueries,
     SqlAlchemyNovelRepository,
+    SqlAlchemyReadingProgressRepository,
+    SqlAlchemyReadingQueries,
     TransactionalSessions,
     initialize_database_schema,
 )
@@ -35,6 +40,7 @@ _LOCAL_LIBRARY = InMemoryLibraryRepository()
 _LOCAL_CONTENT = seeded_content()
 _LOCAL_NOVELS = dao_test()
 _LOCAL_CHAPTERS = seeded_chapters()
+_LOCAL_PROGRESS = InMemoryReadingProgressRepository()
 DEFAULT_NOVELS_DB_URL = "mysql+mysqlconnector://root:test_pass@localhost:3306/novels"
 
 
@@ -53,6 +59,7 @@ def build_use_cases(content_storage: ContentStoragePort | None = None) -> NovelU
         clock=SystemClock(),
         chapters=_LOCAL_CHAPTERS,
         content=content_storage if content_storage is not None else _local_content_storage(),
+        progress=_LOCAL_PROGRESS,
     )
 
 
@@ -74,6 +81,7 @@ def build_chapter_metadata_use_cases(
         ids=UuidIdGenerator(),
         content=content_storage if content_storage is not None else _local_content_storage(),
         clock=SystemClock(),
+        progress=_LOCAL_PROGRESS,
     )
 
 
@@ -105,6 +113,7 @@ def build_mysql_http_strategies(
     sessions = TransactionalSessions(session_factory or _mysql_session_factory())
     novels = SqlAlchemyNovelRepository(sessions)
     chapters = SqlAlchemyChapterRepository(sessions)
+    progress = SqlAlchemyReadingProgressRepository(sessions)
     resolved_content = content_storage if content_storage is not None else _s3_content_storage()
     return build_strategies(
         NovelUseCases(
@@ -117,6 +126,8 @@ def build_mysql_http_strategies(
             genres=SqlAlchemyGenreRepository(sessions),
             content=resolved_content,
             uow=sessions,
+            progress=progress,
+            reading=SqlAlchemyReadingQueries(sessions),
         ),
         ChapterContentUseCases(
             novels=novels,
@@ -132,6 +143,7 @@ def build_mysql_http_strategies(
             content=resolved_content,
             clock=SystemClock(),
             uow=sessions,
+            progress=progress,
         ),
     )
 
@@ -148,6 +160,8 @@ def build_mysql_use_cases() -> NovelUseCases:
         queries=SqlAlchemyNovelQueries(sessions),
         genres=SqlAlchemyGenreRepository(sessions),
         uow=sessions,
+        progress=SqlAlchemyReadingProgressRepository(sessions),
+        reading=SqlAlchemyReadingQueries(sessions),
     )
 
 
@@ -161,6 +175,7 @@ def build_mysql_chapter_metadata_use_cases() -> ChapterMetadataUseCases:
         content=_s3_content_storage(),
         clock=SystemClock(),
         uow=sessions,
+        progress=SqlAlchemyReadingProgressRepository(sessions),
     )
 
 

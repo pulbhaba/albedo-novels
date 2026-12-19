@@ -15,6 +15,7 @@ from albedo_novels_core.domain.models import (
     Novel,
     NovelId,
     NovelStatus,
+    ReadingProgress,
     UserId,
     normalize_isbn,
 )
@@ -193,3 +194,29 @@ class InMemoryLibraryRepository:
     def delete_by_novel(self, novel_id: NovelId) -> None:
         for key in [key for key in self._entries if key[1] == novel_id]:
             del self._entries[key]
+
+    def contains(self, user_id: UserId, novel_id: NovelId) -> bool:
+        return (user_id, novel_id) in self._entries
+
+
+class InMemoryReadingProgressRepository:
+    """Store one reading position per user and novel."""
+
+    def __init__(self, entries: Iterable[ReadingProgress] = ()) -> None:
+        self._entries = {(entry.user_id, entry.novel_id): entry for entry in entries}
+
+    def save(self, progress: ReadingProgress) -> ReadingProgress:
+        self._entries[(progress.user_id, progress.novel_id)] = progress
+        return progress
+
+    def get(self, user_id: UserId, novel_id: NovelId) -> ReadingProgress | None:
+        return self._entries.get((user_id, novel_id))
+
+    def delete_by_novel(self, novel_id: NovelId) -> None:
+        for key in [key for key in self._entries if key[1] == novel_id]:
+            del self._entries[key]
+
+    def delete_by_chapter(self, novel_id: NovelId, chapter_id: ChapterId) -> None:
+        for key, entry in list(self._entries.items()):
+            if entry.novel_id == novel_id and entry.chapter_id == chapter_id:
+                del self._entries[key]

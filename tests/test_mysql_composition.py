@@ -43,7 +43,7 @@ def test_initialize_database_schema_creates_metadata_tables(tmp_path) -> None:
     engine = create_engine(database_url)
     try:
         assert set(inspect(engine).get_table_names()) == {
-            "chapters", "genres", "library_entries", "novel_genres", "novel_tags", "novels", "schema_migrations",
+            "chapters", "genres", "library_entries", "novel_genres", "novel_tags", "novels", "reading_progress", "schema_migrations",
         }
     finally:
         engine.dispose()
