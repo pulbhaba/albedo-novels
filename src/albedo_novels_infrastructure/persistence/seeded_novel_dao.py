@@ -74,7 +74,7 @@ class SeededNovelDao:
         self._novels = [replace(item, moderation=moderation) if item.id == novel_id else item for item in self._novels]
         return True
 
-    def get(self, novel_id: NovelId) -> Novel | None:
+    def get(self, novel_id: NovelId, for_update: bool = False) -> Novel | None:
         return next((novel for novel in self._novels if novel.id == novel_id), None)
 
     def list_published(self) -> list[Novel]:

@@ -305,9 +305,13 @@ class SqlAlchemyNovelRepository:
         statement = select(NovelRow.id).where(NovelRow.isbn == novel.isbn, NovelRow.id != str(novel.id)).limit(1)
         return session.scalar(statement) is not None
 
-    def get(self, novel_id: NovelId) -> Novel | None:
+    def get(self, novel_id: NovelId, for_update: bool = False) -> Novel | None:
+        """Load a novel; ``for_update`` locks its row (``SELECT ... FOR UPDATE`` on MySQL) and re-reads it."""
         with self._session_factory() as session:
-            row = session.get(NovelRow, str(novel_id))
+            if for_update:
+                row = session.get(NovelRow, str(novel_id), with_for_update=True, populate_existing=True)
+            else:
+                row = session.get(NovelRow, str(novel_id))
             return _novels_from_rows(session, [row])[0] if row else None
 
     def list_published(self) -> list[Novel]:

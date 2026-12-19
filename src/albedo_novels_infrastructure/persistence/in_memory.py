@@ -156,7 +156,7 @@ class InMemoryNovelRepository:
         self._novels[novel_id] = replace(novel, moderation=moderation)
         return True
 
-    def get(self, novel_id: NovelId) -> Novel | None:
+    def get(self, novel_id: NovelId, for_update: bool = False) -> Novel | None:
         return self._novels.get(novel_id)
 
     def list_published(self) -> list[Novel]:

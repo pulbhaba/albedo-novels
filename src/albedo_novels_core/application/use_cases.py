@@ -81,13 +81,18 @@ def _require_editor(user: UserContext) -> None:
         raise ForbiddenError("Manuscript access requires ROLE_EDITOR.")
 
 
-def _load_owned_novel(novels: NovelRepository, user: UserContext, novel_id: NovelId) -> Novel:
-    """Load a manuscript the caller authored.
+def _load_owned_novel(
+    novels: NovelRepository,
+    user: UserContext,
+    novel_id: NovelId,
+    for_update: bool = False,
+) -> Novel:
+    """Load a manuscript the caller authored; ``for_update`` locks the novel row.
 
     Another author's novel is reported exactly like a missing one so that
     manuscript IDs do not reveal other writers' work.
     """
-    novel = novels.get(novel_id)
+    novel = novels.get(novel_id, for_update=for_update)
     if novel is None or novel.author_id != user.user_id:
         raise NotFoundError("Novel was not found.")
     return novel
@@ -881,10 +886,14 @@ class ChapterMetadataUseCases:
         content = self._require_content()
         _ensure_reconciled(self._chapters, content, self._uow, novel_id, chapter_id)
         with self._uow.atomic():
+            # Lock the novel row first (as chapter create, delete, and reorder
+            # do), then the chapter. The lock serializes this check with an
+            # administrator's takedown, which locks the same row: a takedown
+            # committed first makes this publish fail, and one that comes later
+            # waits for this publish to commit. It also keeps a concurrent
+            # metadata edit from being overwritten with a stale copy.
+            novel = _load_owned_novel(self._novels, user, novel_id, for_update=True)
             chapter = _get_chapter(self._chapters, novel_id, chapter_id, for_update=True)
-            # Reload the novel under the chapter lock so a concurrent metadata
-            # edit is not overwritten with a stale copy.
-            novel = _load_owned_novel(self._novels, user, novel_id)
             if novel.is_taken_down:
                 raise ConflictError(
                     "This novel was taken down by an administrator; chapters cannot be published until it is restored."

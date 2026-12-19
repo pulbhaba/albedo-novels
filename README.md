@@ -394,7 +394,8 @@ input returns `400 {"error":"validation_error","message":"...","field":"..."}`.
   is taken down by an administrator, publishing (a draft or pending changes)
   returns `409 conflict` with a message saying so; editing, saving drafts,
   and unpublishing still work, and publishing works again once the novel is
-  restored.
+  restored. Publishing locks the novel row before this check, and a takedown
+  locks the same row, so a publish and a takedown never interleave.
 - **Unpublish:** sets `status` to `draft` and `publishedVersion` to `null`;
   the content and history are kept and readers get `404`. Unpublishing a draft
   is a no-op returning `200`. Editing after unpublishing starts a new version,

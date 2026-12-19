@@ -135,8 +135,8 @@ class NovelRepository(Protocol):
     def set_moderation(self, novel_id: NovelId, moderation: Moderation) -> bool:
         """Record an administrator decision on one novel, changing nothing else; return whether it exists."""
 
-    def get(self, novel_id: NovelId) -> Novel | None:
-        """Load a novel by ID."""
+    def get(self, novel_id: NovelId, for_update: bool = False) -> Novel | None:
+        """Load a novel by ID; ``for_update`` locks its row for the current transaction."""
 
     def list_published(self) -> list[Novel]:
         """List published novels."""

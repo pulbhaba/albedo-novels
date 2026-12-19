@@ -450,3 +450,80 @@ def test_genre_slugs_take_forty_characters_with_the_foreign_key_kept(world: Worl
     assert world.novels.get(novel_id).genres == (slug,)
     foreign_keys = inspect(world.engine).get_foreign_keys("novel_genres")
     assert any(key["referred_table"] == "genres" and key["constrained_columns"] == ["genre_slug"] for key in foreign_keys)
+
+
+def _separate_moderation(world: World) -> ModerationUseCases:
+    """Administration use cases with their own sessions, so their writes commit on their own."""
+    if world.engine is None:
+        return world.moderation
+    sessions = TransactionalSessions(sessionmaker(bind=world.engine, expire_on_commit=False))
+    return ModerationUseCases(
+        SqlAlchemyNovelRepository(sessions),
+        SqlAlchemyChapterRepository(sessions),
+        InMemoryContentStorage(),
+        _Clock(),
+        queries=SqlAlchemyNovelQueries(sessions),
+        genres=SqlAlchemyGenreRepository(sessions),
+    )
+
+
+def test_a_takedown_committed_before_the_publish_lock_blocks_the_publish(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    novel_id, _ = world.published_novel("Glass")
+    chapter = world.chapter_use_cases.create_chapter(AUTHOR, novel_id, "Next", "More words")
+    administrator = _separate_moderation(world)
+    original_get = world.novels.get
+    locked_reads: list[NovelId] = []
+
+    def get(requested: NovelId, for_update: bool = False):  # noqa: ANN202
+        # The takedown commits after the publish's ownership check and just
+        # before the publish takes the novel row lock.
+        if for_update and not locked_reads:
+            administrator.take_down(ADMIN, novel_id, "Spam")
+        if for_update:
+            locked_reads.append(requested)
+        return original_get(requested, for_update=for_update)
+
+    monkeypatch.setattr(world.novels, "get", get)
+
+    with pytest.raises(ConflictError, match="taken down"):
+        world.chapter_use_cases.publish_chapter(AUTHOR, novel_id, chapter.chapter_id)
+    assert locked_reads == [novel_id]
+    assert not world.chapters.get(novel_id, chapter.chapter_id).is_published
+    assert world.novels.get(novel_id).moderation.reason == "Spam"
+
+
+def test_a_publish_waits_for_a_concurrent_takedown_on_mysql(world: World) -> None:
+    if world.engine is None or world.engine.dialect.name != "mysql":
+        pytest.skip("row locks are MySQL only")
+    import threading
+    import time
+
+    novel_id, _ = world.published_novel("Glass")
+    chapter = world.chapter_use_cases.create_chapter(AUTHOR, novel_id, "Next", "More words")
+    locked = threading.Event()
+
+    def take_down_slowly() -> None:
+        # An administrator transaction holds the novel row lock while the publish starts.
+        with world.engine.begin() as connection:
+            connection.exec_driver_sql("SELECT id FROM novels WHERE id = %s FOR UPDATE", (novel_id,))
+            locked.set()
+            time.sleep(1.0)
+            connection.exec_driver_sql(
+                "UPDATE novels SET moderation_state = 'taken_down', moderation_reason = 'Spam',"
+                " moderated_by = 'admin-1', moderated_at = '2026-12-20T00:00:00+00:00' WHERE id = %s",
+                (novel_id,),
+            )
+
+    administrator = threading.Thread(target=take_down_slowly)
+    administrator.start()
+    assert locked.wait(10)
+    started = time.monotonic()
+    try:
+        with pytest.raises(ConflictError, match="taken down"):
+            world.chapter_use_cases.publish_chapter(AUTHOR, novel_id, chapter.chapter_id)
+    finally:
+        administrator.join()
+    assert time.monotonic() - started >= 0.5
+    assert not world.chapters.get(novel_id, chapter.chapter_id).is_published
