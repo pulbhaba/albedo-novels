@@ -201,7 +201,10 @@ unknown genre, returns `400` with
 
 `GET /novels/{novelId}` (`ROLE_USER`) returns one novel under the same
 visibility rule. Hidden and missing novels both return `404`, so direct IDs do
-not reveal unpublished work, including to an owner or editor.
+not reveal unpublished work, including to an owner or editor. This response
+alone adds two fields for the caller: `inLibrary` (boolean, whether the caller
+favorited the novel) and `progress` (the caller's
+[reading progress](#reading-progress) or `null`).
 
 `GET /genres` returns the allowed genres for any signed-in user, whatever their
 roles: `{"items": [{"slug": "fantasy", "name": "Fantasy"}, ...]}`. The list
@@ -217,7 +220,7 @@ and writes needs both `ROLE_USER` and `ROLE_EDITOR`.
 
 | Role | Routes | Rights |
 | --- | --- | --- |
-| `ROLE_USER` | `/novels/**`, `/library/**` | Read the catalog, published novels and chapters; manage their own library |
+| `ROLE_USER` | `/novels/**`, `/library/**` | Read the catalog, published novels and chapters; manage their own library and reading progress |
 | `ROLE_EDITOR` | `/manuscripts/**` | Create novels and manage the novels and chapters they authored, including drafts |
 | `ROLE_ADMIN` | none yet | Administration only; grants no reader or writer rights |
 
@@ -230,7 +233,8 @@ other writers' work.
 Errors use the body `{"error": "<code>", "message": "<text>"}`; validation
 errors (`400 validation_error`) also name the offending input in `field`
 (`title`, `isbn`, `synopsis`, `coverUrl`, `genres`, `tags`, `completionStatus`,
-`status`, or `body` for a manuscript; the query parameter for the catalog).
+`status`, or `body` for a manuscript; the query parameter for the catalog;
+`chapterId`, `position`, or `body` for reading progress).
 Unknown paths
 return `404 not_found`; a known path with an unsupported method returns
 `405 method_not_allowed` with an `Allow` header. `OPTIONS` requests that are not
@@ -291,7 +295,14 @@ published book to the current user's library. Repeating the request is idempoten
 returns the existing favorite with its original timestamp. The in-memory composition keeps favorites in
 memory; the MySQL composition uses the `library_entries` table. The authenticated
 `GET /library` endpoint returns the current user's readable favorites as
-`{"items":[{"novel": <novel representation>, "favoritedAt": <timestamp>}]}`.
+`{"items":[{"novel": <novel representation>, "favoritedAt": <timestamp>,
+"progress": <reading progress or null>, "latestChapter": {"chapterId",
+"number", "title", "publishedAt"} or null, "unreadChapterCount": <integer>}]}`.
+`latestChapter` is the last published chapter in reading order (its `number`
+equals the published chapter count). `unreadChapterCount` counts the published
+chapters after the progress chapter, or all published chapters when there is
+no progress. Progress, latest chapters, and counts for the whole library are
+loaded with a fixed number of aggregate queries.
 Stale entries for deleted or no-longer-visible novels are omitted.
 The authenticated `DELETE /library/{novelId}/favorite` endpoint removes the
 favorite for the current user and returns `204 No Content`; repeating the
@@ -379,24 +390,86 @@ input returns `400 {"error":"validation_error","message":"...","field":"..."}`.
 - **Reorder:** `chapterIds` must list every chapter of the novel exactly once
   (`400` with `field: chapterIds` for missing, extra, unknown, or duplicate
   IDs, or a non-list). The new order is applied atomically.
-- **Delete:** removes the chapter and all its content versions; later
-  chapters move up so `displayOrder` stays contiguous.
+- **Delete:** removes the chapter, all its content versions, and every
+  reader's progress that points at it; later chapters move up so
+  `displayOrder` stays contiguous.
 
 #### Reader routes
 
 Require `ROLE_USER`.
 
-- `GET /novels/{novelId}/chapters` returns
-  `{"items":[{"novelId","chapterId","title","displayOrder","status"}…]}` with
-  only published chapters, in display order, when the book is visible
-  (otherwise `404`).
+Chapter **numbers** count published chapters only: the published chapters in
+reading order (`displayOrder`, then chapter ID) are numbered 1, 2, 3, …, so a
+draft between two published chapters takes no number and does not shift the
+others. Numbers follow reorder, publish, unpublish, and delete immediately.
+`displayOrder` stays the author's position among all chapters.
+
+- `GET /novels/{novelId}/chapters` returns `{"items":[…]}` with only the
+  published chapters, in reading order, when the book is visible (otherwise
+  `404`). Each item:
+
+  | Field | Type | Meaning |
+  | --- | --- | --- |
+  | `novelId`, `chapterId`, `title`, `displayOrder` | | As in the chapter model |
+  | `status` | `"published"` | Always published here |
+  | `number` | integer | 1-based position among the published chapters |
+  | `publishedAt` | ISO-8601 string | First publication |
+  | `lastPublishedAt` | ISO-8601 string | Most recent publication |
+  | `wordCount` | integer | Words in the working draft (equal to the published text unless the chapter has unpublished changes) |
+
 - `GET /novels/{novelId}/chapters/{chapterId}` returns the published version
-  only: `{"novelId","chapterId","title","displayOrder","version","publishedAt",
-  "lastPublishedAt","wordCount","body"}`. Draft chapters, unpublished edits,
-  and chapters of hidden books are never returned (`404`).
+  only. Draft chapters, unpublished edits, and chapters of hidden books are
+  never returned (`404`).
+
+  | Field | Type | Meaning |
+  | --- | --- | --- |
+  | `novelId`, `chapterId`, `title`, `displayOrder` | | As in the chapter model |
+  | `novelTitle` | string | The novel's title |
+  | `number` | integer | 1-based position among the published chapters |
+  | `totalPublishedChapters` | integer | Published chapters in the novel |
+  | `previousChapterId`, `nextChapterId` | string or `null` | Adjacent published chapters in reading order; `null` at either end |
+  | `version` | integer | Published body version |
+  | `publishedAt`, `lastPublishedAt` | ISO-8601 string | First and most recent publication |
+  | `wordCount` | integer | Words in the published body |
+  | `body` | string | Published body |
 
 Version history is available only to the author (the public
 `/novels/{novelId}/chapters/{chapterId}/versions` route was removed).
+
+#### Reading progress
+
+Each reader has at most one reading position per novel, stored on the server
+so it follows them across devices. Require `ROLE_USER` (`403` otherwise).
+
+| Route | Request | Success |
+| --- | --- | --- |
+| `PUT /novels/{novelId}/progress` | `{"chapterId": string, "position"?: number or null}` | `200` reading progress |
+| `GET /novels/{novelId}/progress` | – | `200` reading progress; `404 not_found` when there is none |
+
+Reading progress body:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `novelId`, `chapterId` | string | The novel and the chapter the reader is on |
+| `chapterNumber` | integer | The chapter's current number among the published chapters |
+| `position` | number or `null` | Scroll fraction within the chapter, `0` to `1`; `null` when not sent |
+| `updatedAt` | ISO-8601 string | Time of the last `PUT` |
+
+- `PUT` replaces the reader's position in the novel (last write wins, moving
+  back is allowed). It is the only reader request that writes; every reader
+  `GET` is read-only.
+- `chapterId` must be a non-empty string of at most 255 characters
+  (`field: chapterId`); `position`, when present and not `null`, must be a
+  number from 0 to 1 (`field: position`; booleans and strings are rejected); a
+  non-object body returns `field: body`. All `400 validation_error`.
+- The chapter must be a published chapter of the novel, and the novel must be
+  visible; otherwise `404 not_found` (drafts, unknown chapters, another
+  novel's chapter, hidden or missing novels).
+- Progress that points at a chapter that is no longer published reads as no
+  progress: `GET` returns `404`, and `progress` is `null` in `GET /library`
+  and `GET /novels/{novelId}` (unread counts then cover every published
+  chapter). The stored row is kept, so republishing the chapter restores it.
+  Deleting the chapter or the novel deletes the progress.
 
 #### Storage
 
@@ -423,7 +496,8 @@ synopsis, cover URL, timestamps, and last modifier; `novel_genres` and
 `novel_tags` hold the ordered genre slugs and tags; `genres` holds the allowed
 genres; the `chapters` table holds chapter IDs, titles, display order,
 publication status and times, word count, and the latest and published body
-versions. Chapter bodies and cover images
+versions; `reading_progress` holds each reader's chapter and scroll position
+per novel. Chapter bodies and cover images
 belong in resource/content storage. The resulting schema is documented in
 `src/albedo_novels_infrastructure/persistence/schema.sql`.
 The baseline ER model and its auth-owned `users` boundary are documented in
@@ -450,6 +524,7 @@ edited; schema changes add a new migration.
 | `0004` | Create `genres` (seeded with the default list), `novel_genres`, and `novel_tags` |
 | `0005` | Normalize stored ISBNs; when two novels normalize to the same ISBN, the oldest (`created_at`, then ID) keeps it and the others are set to `null` with a logged warning |
 | `0006` | Add chapter `created_at` (backfilled from the novel's `created_at`), `updated_at` (backfilled from `published_at`, else the novel's `updated_at`), `last_published_at` (backfilled from `published_at` for published chapters), `word_count` (default `0`), `published_version`, and `latest_version` |
+| `0007` | Create `reading_progress` (`user_id`, `novel_id`, `chapter_id`, `position` double, `updated_at`; primary key `user_id, novel_id`; foreign keys to `novels` and `chapters` with `ON DELETE CASCADE`; indexes on `novel_id` and `chapter_id`) |
 
 Migration `0006` cannot read chapter bodies, which live in content storage, so
 it leaves `latest_version` `NULL` for existing chapters. A backfill then sets
