@@ -1,16 +1,28 @@
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from albedo_novels_infrastructure.auth import JwtAuthenticator
-from albedo_novels_infrastructure.composition import build_http_strategies
+from albedo_novels_infrastructure.composition import build_local_http_strategies, configured_database_url
 from albedo_novels_infrastructure.config import ALLOWED_HEADERS, ALLOWED_METHODS, cors_allowed_origins
 from albedo_novels_infrastructure.http import HttpApplication, HttpRequest, ROUTES, Route
+from albedo_novels_infrastructure.persistence.sqlalchemy import initialize_database_schema
 
 
-app = FastAPI(title="Albedo Novel Service")
+@asynccontextmanager
+async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
+    database_url = configured_database_url()
+    if database_url is not None:
+        initialize_database_schema(database_url)
+    yield
+
+
+app = FastAPI(title="Albedo Novel Service", lifespan=_lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(cors_allowed_origins()),
@@ -21,7 +33,7 @@ app.add_middleware(
 
 
 def _application() -> HttpApplication:
-    return HttpApplication(JwtAuthenticator(), build_http_strategies())
+    return HttpApplication(JwtAuthenticator(), build_local_http_strategies())
 
 
 def _endpoint(route: Route):

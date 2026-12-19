@@ -9,8 +9,10 @@ from urllib.parse import urlencode
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy import create_engine, inspect
 
 from albedo_novels_core.domain.models import UserContext, UserId
+from albedo_novels_infrastructure.composition import _mysql_session_factory
 from albedo_novels_infrastructure.persistence.in_memory import InMemoryChapterRepository
 
 from albedo_novels_local import app as local_app
@@ -18,6 +20,7 @@ from albedo_novels_local import app as local_app
 
 @pytest.fixture(autouse=True)
 def auth_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NOVELS_DB_URL", raising=False)
     monkeypatch.setenv("AUTH_ISSUER", "https://auth.example.test")
     monkeypatch.setenv("AUTH_AUDIENCE", "albedo-novel-service")
     monkeypatch.setenv("AUTH_JWKS_URL", "https://auth.example.test/jwks")
@@ -192,6 +195,64 @@ def test_create_novel_returns_owned_draft() -> None:
     assert body["authorId"] == "creator-1"
     assert body["isbn"] == "978-000000099"
     assert body["status"] == "draft"
+
+
+def test_local_app_loads_and_writes_novels_using_configured_database(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database_url = f"sqlite:///{tmp_path / 'novels.db'}"
+    chapter_directory = tmp_path / "chapter-content"
+    monkeypatch.setenv("NOVELS_DB_URL", database_url)
+    monkeypatch.setenv("NOVELS_CHAPTER_CONTENT_DIR", str(chapter_directory))
+
+    async def run_lifespan() -> None:
+        async with local_app._lifespan(local_app.app):
+            pass
+
+    _mysql_session_factory.cache_clear()
+    try:
+        asyncio.run(run_lifespan())
+        engine = create_engine(database_url)
+        try:
+            assert set(inspect(engine).get_table_names()) == {
+                "chapters",
+                "library_entries",
+                "novels",
+            }
+        finally:
+            engine.dispose()
+
+        owner = UserContext(UserId("database-author"))
+        with patch("albedo_novels_infrastructure.auth.JwtVerifier.verify", return_value=owner):
+            initial = _request("GET", "/novels", headers=_build_event_headers())
+            created = _request(
+                "POST",
+                "/novels",
+                headers=_build_event_headers(),
+                body={"title": "Persisted Local Novel"},
+            )
+            novel_id = created.json()["id"]
+            loaded = _request("GET", f"/novels/{novel_id}", headers=_build_event_headers())
+            listed = _request("GET", "/novels", headers=_build_event_headers())
+            content = _request(
+                "PUT",
+                f"/novels/{novel_id}/chapters/chapter-1",
+                headers=_build_event_headers(),
+                body={"body": "Chapter body stored on disk"},
+            )
+
+        assert initial.status_code == 200
+        assert initial.json()["items"] == []
+        assert created.status_code == 201
+        assert loaded.status_code == 200
+        assert loaded.json()["title"] == "Persisted Local Novel"
+        assert listed.json()["total"] == 1
+        assert listed.json()["items"][0]["id"] == novel_id
+        assert content.status_code == 201
+        assert any(chapter_directory.rglob("*.json"))
+    finally:
+        _mysql_session_factory.cache_clear()
 
 
 def test_create_novel_rejects_invalid_body() -> None:

@@ -4,7 +4,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from sqlalchemy import CheckConstraint, ForeignKey, Index, String, UniqueConstraint, delete, func, select
+from sqlalchemy import CheckConstraint, ForeignKey, Index, String, UniqueConstraint, create_engine, delete, func, select
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from albedo_novels_core.domain.models import Chapter, ChapterId, LibraryEntry, Novel, NovelId, NovelStatus, UserId
@@ -51,6 +52,35 @@ class ChapterRow(Base):
 
 
 SessionFactory = Callable[[], Session]
+
+
+def initialize_database_schema(database_url: str) -> None:
+    """Create the configured MySQL database and ensure the novels tables exist."""
+    url = make_url(database_url)
+    if url.get_backend_name() == "mysql":
+        if not url.database:
+            raise ValueError("The MySQL connection URL must include a database name.")
+        server_url = URL.create(
+            drivername=url.drivername,
+            username=url.username,
+            password=url.password,
+            host=url.host,
+            port=url.port,
+            query=url.query,
+        )
+        server_engine = create_engine(server_url)
+        try:
+            with server_engine.begin() as connection:
+                database = connection.dialect.identifier_preparer.quote(url.database)
+                connection.exec_driver_sql(f"CREATE DATABASE IF NOT EXISTS {database}")
+        finally:
+            server_engine.dispose()
+
+    engine = create_engine(url)
+    try:
+        Base.metadata.create_all(engine)
+    finally:
+        engine.dispose()
 
 
 class SqlAlchemyNovelRepository:

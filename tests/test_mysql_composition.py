@@ -1,14 +1,24 @@
 from __future__ import annotations
 
-from sqlalchemy import create_engine
+from contextlib import contextmanager
+
+from sqlalchemy import create_engine, inspect
+from sqlalchemy.dialects import mysql
 from sqlalchemy.orm import sessionmaker
 import pytest
 
 from albedo_novels_core.domain.models import Novel, NovelId, NovelStatus, UserContext, UserId
-from albedo_novels_infrastructure.composition import build_mysql_http_strategies
+from albedo_novels_infrastructure.composition import (
+    build_mysql_http_strategies,
+    configured_database_url,
+)
 from albedo_novels_infrastructure.http import HttpApplication, HttpRequest
 from albedo_novels_infrastructure.persistence.in_memory import InMemoryContentStorage
-from albedo_novels_infrastructure.persistence.sqlalchemy import Base, SqlAlchemyNovelRepository
+from albedo_novels_infrastructure.persistence.sqlalchemy import (
+    Base,
+    SqlAlchemyNovelRepository,
+    initialize_database_schema,
+)
 
 
 class _Authenticator:
@@ -17,6 +27,71 @@ class _Authenticator:
 
     def authenticate(self, headers: object) -> UserContext:
         return self._user
+
+
+def test_configured_database_url_reads_trimmed_environment_value() -> None:
+    assert configured_database_url({}) is None
+    assert configured_database_url({"NOVELS_DB_URL": "   "}) is None
+    assert configured_database_url({"NOVELS_DB_URL": " sqlite:///novels.db "}) == "sqlite:///novels.db"
+
+
+def test_initialize_database_schema_creates_metadata_tables(tmp_path) -> None:
+    database_url = f"sqlite:///{tmp_path / 'novels.db'}"
+
+    initialize_database_schema(database_url)
+
+    engine = create_engine(database_url)
+    try:
+        assert set(inspect(engine).get_table_names()) == {"chapters", "library_entries", "novels"}
+    finally:
+        engine.dispose()
+
+
+def test_initialize_database_schema_requires_mysql_database_name() -> None:
+    with pytest.raises(ValueError, match="database name"):
+        initialize_database_schema("mysql+mysqlconnector://root:test_pass@localhost:3306")
+
+
+def test_initialize_database_schema_creates_mysql_database_before_tables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    statements: list[str] = []
+    engines: list[object] = []
+
+    class _Connection:
+        dialect = mysql.dialect()
+
+        def exec_driver_sql(self, statement: str) -> None:
+            statements.append(statement)
+
+    class _Engine:
+        def __init__(self, database: str | None) -> None:
+            self.database = database
+
+        @contextmanager
+        def begin(self):
+            yield _Connection()
+
+        def dispose(self) -> None:
+            return None
+
+    def fake_create_engine(url):
+        engine = _Engine(url.database)
+        engines.append(engine)
+        return engine
+
+    created_table_engines: list[object] = []
+    monkeypatch.setattr("albedo_novels_infrastructure.persistence.sqlalchemy.create_engine", fake_create_engine)
+    monkeypatch.setattr(
+        "albedo_novels_infrastructure.persistence.sqlalchemy.Base.metadata.create_all",
+        created_table_engines.append,
+    )
+
+    initialize_database_schema("mysql+mysqlconnector://root:test_pass@mysql:3306/novels")
+
+    assert statements == ["CREATE DATABASE IF NOT EXISTS novels"]
+    assert [engine.database for engine in engines] == [None, "novels"]
+    assert created_table_engines == [engines[1]]
 
 
 def test_mysql_http_composition_persists_chapters_using_sql_novel_authorization() -> None:
