@@ -100,7 +100,10 @@ Build the deployable Lambda ZIP from the repository root:
 The artifact is written to `dist/albedo-novels-lambda.zip`. It contains the
 Lambda handler, the core and infrastructure packages, and the runtime
 dependencies declared in `pyproject.toml`. Local-only FastAPI and Uvicorn
-dependencies are not installed into the Lambda artifact. Set `PYTHON_BIN` to
+dependencies are not installed into the Lambda artifact. Pillow (cover image
+decoding) ships native code like `cryptography` does, so build the artifact on
+Linux for the Lambda architecture (CI builds on x86-64 Ubuntu; the manylinux
+wheels it installs run on the Lambda Python 3.12 runtime). Set `PYTHON_BIN` to
 choose the interpreter used for staging, for example
 `PYTHON_BIN=.venv/bin/python ./scripts/build_lambda.sh`.
 
@@ -164,7 +167,8 @@ Every novel response uses these fields. Reader views (`/novels`,
 | `status` | `"draft"` or `"published"` | Publication status; changes only by publishing a chapter |
 | `createdAt`, `updatedAt` | ISO-8601 string | `updatedAt` also moves whenever a chapter is published |
 | `synopsis` | string | Plain text, at most 5000 characters; `""` when unset |
-| `coverUrl` | string or `null` | Absolute `http`/`https` URL, at most 500 characters, without a user name or password and without whitespace, control, or format characters |
+| `coverUrl` | string or `null` | External cover the author pasted: absolute `http`/`https` URL, at most 500 characters, without a user name or password and without whitespace, control, or format characters |
+| `coverImageUrl` | string or `null` | Uploaded cover (see [Cover images](#cover-images)): `/covers/{novelId}/{sha256}.{jpg\|png\|webp}`, a path relative to the service root, or `null` when none was uploaded. Display `coverImageUrl ?? coverUrl`: an upload wins |
 | `genres` | string[] | 0–3 genre slugs from `GET /genres`, in the author's order |
 | `tags` | string[] | 0–10 free-text tags, 1–30 characters, trimmed, lower-cased, de-duplicated |
 | `completionStatus` | `"ongoing"`, `"completed"`, or `"hiatus"` | Default `"ongoing"` |
@@ -218,7 +222,9 @@ and non-fiction; administrators add, rename, and retire genres (see
 
 ### Authorization
 
-Every route except `GET /health` requires a bearer token. Roles are
+Every route except `GET /health` and the public cover route
+`GET /covers/{novelId}/{file}` (see [Cover images](#cover-images)) requires a
+bearer token. Roles are
 independent permissions: no role implies another, so a person who both reads
 and writes needs both `ROLE_USER` and `ROLE_EDITOR`.
 
@@ -600,12 +606,86 @@ assigned to a novel, but novels that have it keep it, authors may resubmit
 it, and the catalog `genre` filter still accepts it. Setting `retired` to
 `false` brings it back.
 
+### Cover images
+
+Authors upload a cover instead of (or as well as) pasting `coverUrl`. The two
+stay separate fields so that saving the metadata form never turns an upload
+into an external URL: clients show `coverImageUrl` when it is set and fall
+back to `coverUrl`.
+
+| Route | Auth | Request | Response |
+| --- | --- | --- | --- |
+| `PUT /manuscripts/{novelId}/cover` | `ROLE_EDITOR`, author | Raw image body; `Content-Type: image/jpeg`, `image/png`, or `image/webp` | `200` manuscript novel with the new `coverImageUrl` |
+| `DELETE /manuscripts/{novelId}/cover` | `ROLE_EDITOR`, author | – | `204` (also when there is no cover) |
+| `GET /manuscripts/{novelId}/cover` | `ROLE_EDITOR`, author | – | `200` image bytes, `Cache-Control: private, no-cache`; `404` without a cover |
+| `GET /covers/{novelId}/{sha256}.{ext}` | none | – | `200` image bytes while the novel is publicly visible; else `404` |
+
+Upload rules, checked after the role (`403`) and authorship (`404`, like
+every manuscript route), so other writers learn nothing from validation
+errors:
+
+| Problem | Status | `error` | `field` |
+| --- | --- | --- | --- |
+| `Content-Type` missing or not one of the three types (parameters are ignored) | `415` | `unsupported_media_type` | `Content-Type` |
+| Empty body | `400` | `validation_error` | `body` |
+| Body larger than 2 MiB (2 097 152 bytes) | `413` | `payload_too_large` | `body` |
+| Leading magic bytes are not the declared format (a spoofed `Content-Type`) | `400` | `validation_error` | `body` |
+| Not decodable by the declared format's decoder, or truncated | `400` | `validation_error` | `body` |
+| Width or height outside 200–4000 pixels (no aspect-ratio rule) | `400` | `validation_error` | `body` |
+
+An accepted image is decoded and re-encoded in the same format with Pillow:
+EXIF (including GPS), XMP, comments, and PNG text chunks are dropped, the EXIF
+orientation is applied to the pixels, only the first frame of an animation is
+kept, and the ICC colour profile is preserved. The stored object is named by
+the SHA-256 of the re-encoded bytes, so each upload gets a new URL and old URLs
+stop working; the replaced object is deleted after the novel points at the new
+one. Removing the cover or deleting the novel deletes its objects. Metadata
+updates (`PATCH /manuscripts/{novelId}`) never change the uploaded cover.
+
+The public route is the only unauthenticated data route, so covers load in
+plain `<img>` tags. It serves the novel's *current* cover only while the novel
+is publicly visible (published, with a published chapter, not taken down);
+drafts, taken-down novels, replaced or unknown hashes, and malformed names all
+return the same `404 not_found` JSON. Image responses carry `Content-Type` (the
+stored format), `X-Content-Type-Options: nosniff`, `Content-Security-Policy:
+default-src 'none'; sandbox`, and `Cross-Origin-Resource-Policy: cross-origin`;
+public responses add `Cache-Control: public, max-age=31536000, immutable`.
+Because public responses are cacheable for a year, a takedown stops new
+fetches but cannot recall copies already held by browsers or shared caches.
+Authors preview covers of unpublished novels by fetching
+`GET /manuscripts/{novelId}/cover` with their bearer token and showing the
+result as a blob URL.
+
+`coverImageUrl` is relative to the service root; browser clients prefix it
+with their novels API base (for the web app, `/api`). That requires the
+proxies to forward `covers`:
+
+- The production Nginx `location ~ ^/api/(novels|library|manuscripts|genres|moderation)(/|$)`
+  must add `covers`, and the server (or that location) needs
+  `client_max_body_size 3m` because the Nginx default of 1 MiB is below the
+  2 MiB upload limit.
+- The frontend development proxy (`NOVELS_PATHS` in `api-proxy.config.js`)
+  must add `covers`.
+- Behind API Gateway, the HTTP API (payload format 2.0) base64-encodes binary
+  request bodies and accepts `isBase64Encoded` responses, which the Lambda
+  adapter handles; a REST API would also need `image/*` binary media types. A
+  JWT authorizer on the gateway must leave `GET /covers/{proxy+}` open.
+
+Storage: the local Compose runner stores covers as files under
+`$NOVELS_CHAPTER_CONTENT_DIR/covers/` (the `novels-chapter-content` volume);
+runs without that directory keep them in memory. The Lambda composition stores
+them in the chapter content bucket under `covers/{novelId}/{sha256}.{ext}`;
+the Lambda role needs `s3:PutObject`, `s3:GetObject`, and `s3:DeleteObject` on
+`arn:aws:s3:::BUCKET/covers/*`, and `s3:ListBucket` for the `covers/*`
+prefix (novel deletion). The bucket stays private.
+
 ## SQLAlchemy persistence
 
 Novel persistence stores lightweight metadata only. The `novels` table holds
 the title, author ID and name, publication and completion status, ISBN,
-synopsis, cover URL, timestamps, last modifier, and the latest administrator
-decision (moderation state, reason, administrator, time); `novel_genres` and
+synopsis, cover URL, uploaded cover image (hash and media type), timestamps,
+last modifier, and the latest administrator decision (moderation state,
+reason, administrator, time); `novel_genres` and
 `novel_tags` hold the ordered genre slugs and tags; `genres` holds the genres
 and whether each is retired; the `chapters` table holds chapter IDs, titles, display order,
 publication status and times, word count, and the latest and published body
@@ -640,6 +720,7 @@ edited; schema changes add a new migration.
 | `0007` | Create `reading_progress` (`user_id`, `novel_id`, `chapter_id`, `position` double, `updated_at`; primary key `user_id, novel_id`; foreign keys to `novels` and `chapters` with `ON DELETE CASCADE`; indexes on `novel_id` and `chapter_id`) |
 | `0008` | Add `chapters.published_word_count` (words in the published body, used by reader views; `NULL` while a draft). Backfilled from `word_count` for published chapters without unpublished changes; the remaining published chapters are backfilled from content storage after migrating (see below) |
 | `0009` | Add novel `moderation_state` (default `published`, so every existing novel stays visible), `moderation_reason`, `moderated_by`, `moderated_at`, and an index on `moderation_state`; add `genres.retired` (default false). On MySQL, widen `genres.slug` and `novel_genres.genre_slug` from 32 to 40 characters (the foreign key is dropped for the change and re-created) |
+| `0010` | Add novel `cover_image_hash` and `cover_image_type` (both `NULL`: no uploaded cover) |
 
 Migration `0006` cannot read chapter bodies, which live in content storage, so
 it leaves `latest_version` `NULL` for existing chapters. A backfill then sets
