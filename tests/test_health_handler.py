@@ -145,7 +145,7 @@ def test_publish_route_rejects_reader() -> None:
     assert json.loads(response["body"])["error"] == "forbidden"
 
 
-def test_chapter_publish_route_rejects_an_existing_publication() -> None:
+def test_chapter_publish_route_is_a_no_op_for_a_publication_without_changes() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
         return_value=UserContext(UserId("user-1"), frozenset({"ROLE_EDITOR"})),
@@ -159,8 +159,8 @@ def test_chapter_publish_route_rejects_an_existing_publication() -> None:
             None,
         )
 
-    assert response["statusCode"] == 409
-    assert json.loads(response["body"])["error"] == "conflict"
+    assert response["statusCode"] == 200
+    assert json.loads(response["body"])["hasUnpublishedChanges"] is False
 
 
 def test_get_novels_returns_paginated_list_when_authenticated() -> None:
@@ -447,11 +447,12 @@ def test_chapter_content_routes_write_read_and_list_versions() -> None:
         latest = lambda_handler(_event("GET", "/novels/novel-001/chapters/novel-001-chapter-1", headers=headers), None)
         versions = lambda_handler(_event("GET", "/manuscripts/novel-001/chapters/novel-001-chapter-1/versions", headers=headers), None)
 
-    # The seeded published chapter already has version 1.
-    assert first["statusCode"] == 201
-    assert json.loads(second["body"])["version"] == 3
-    assert json.loads(latest["body"])["body"] == "Revised"
-    assert [item["version"] for item in json.loads(versions["body"])["items"]] == [3, 2, 1]
+    # The seeded published chapter has version 1; edits coalesce into version 2
+    # and readers keep the published version until "publish changes".
+    assert first["statusCode"] == 200
+    assert json.loads(second["body"])["version"] == 2
+    assert json.loads(latest["body"])["body"] == "The opening chapter of The Glass Compass."
+    assert [item["version"] for item in json.loads(versions["body"])["items"]] == [2, 1]
 
 
 def test_chapter_metadata_routes_return_canonical_ids_in_display_order(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -481,7 +482,7 @@ def test_chapter_metadata_routes_return_canonical_ids_in_display_order(monkeypat
     second_body = json.loads(second["body"])
     listed_body = json.loads(listed["body"])
     assert first["statusCode"] == 201
-    assert set(first_body) == {"novelId", "chapterId", "title", "displayOrder", "status"}
+    assert set(first_body) == MANUSCRIPT_CHAPTER_FIELDS
     assert first_body["status"] == "draft"
     assert first_body["displayOrder"] == 1
     assert second["statusCode"] == 201
@@ -491,7 +492,7 @@ def test_chapter_metadata_routes_return_canonical_ids_in_display_order(monkeypat
         first_body["chapterId"], second_body["chapterId"]
     ]
     assert listed_body["items"][0]["title"] == "Opening"
-    assert content["statusCode"] == 201
+    assert content["statusCode"] == 200
     assert json.loads(content["body"])["chapterId"] == first_body["chapterId"]
 
 
@@ -564,7 +565,6 @@ READER_ROUTES = (
     ("GET", "/novels/novel-001", None),
     ("GET", "/novels/novel-001/chapters", None),
     ("GET", "/novels/novel-001/chapters/novel-001-chapter-1", None),
-    ("GET", "/novels/novel-001/chapters/novel-001-chapter-1/versions", None),
     ("GET", "/library", None),
     ("PUT", "/library/novel-001/favorite", None),
     ("DELETE", "/library/novel-001/favorite", None),
@@ -580,6 +580,11 @@ MANUSCRIPT_ROUTES = (
     ("PUT", "/manuscripts/novel-001/chapters/novel-001-chapter-1", {"body": "Text"}),
     ("GET", "/manuscripts/novel-001/chapters/novel-001-chapter-1/versions", None),
     ("POST", "/manuscripts/novel-001/chapters/novel-001-chapter-1/publish", None),
+    ("POST", "/manuscripts/novel-001/chapters/novel-001-chapter-1/unpublish", None),
+    ("PATCH", "/manuscripts/novel-001/chapters/novel-001-chapter-1", {"title": "Renamed"}),
+    ("PUT", "/manuscripts/novel-001/chapters/order", {"chapterIds": ["novel-001-chapter-1"]}),
+    ("DELETE", "/manuscripts/novel-001/chapters/novel-001-chapter-1", None),
+    ("DELETE", "/manuscripts/novel-004", None),
 )
 OWNED_MANUSCRIPT_ROUTES = MANUSCRIPT_ROUTES[2:]
 
@@ -924,3 +929,213 @@ def test_bidi_and_over_long_name_claims_fall_back_to_the_subject() -> None:
 
     assert long_name["authorName"] == "user-1"
     assert bidi_name["authorName"] == "user-1"
+
+
+# Chapter lifecycle contract. The same scenarios run against the other
+# adapter (tests/test_local_app.py and tests/test_health_handler.py).
+
+MANUSCRIPT_CHAPTER_FIELDS = {
+    "novelId", "chapterId", "title", "displayOrder", "status", "createdAt", "updatedAt", "publishedAt",
+    "lastPublishedAt", "wordCount", "hasUnpublishedChanges", "publishedVersion", "latestVersion",
+}
+DRAFT_FIELDS = MANUSCRIPT_CHAPTER_FIELDS | {"version", "body"}
+READER_CHAPTER_FIELDS = {
+    "novelId", "chapterId", "title", "displayOrder", "version", "publishedAt", "lastPublishedAt", "wordCount", "body",
+}
+
+
+def _chapter_path(chapter_id: str, suffix: str = "", novel_id: str = "novel-004") -> str:
+    return f"/manuscripts/{novel_id}/chapters/{chapter_id}{suffix}"
+
+
+def test_new_chapter_may_be_empty_and_its_draft_reads_as_empty() -> None:
+    status, created = _send("POST", "/manuscripts/novel-004/chapters", roles=EDITOR_ROLES)
+    draft_status, draft = _send("GET", _chapter_path(created["chapterId"]), roles=EDITOR_ROLES)
+    _, with_body = _send(
+        "POST", "/manuscripts/novel-004/chapters", roles=EDITOR_ROLES, body={"title": "Second", "body": "Two words"}
+    )
+
+    assert status == 201
+    assert set(created) == MANUSCRIPT_CHAPTER_FIELDS
+    assert (created["title"], created["status"], created["displayOrder"]) == ("Untitled chapter", "draft", 1)
+    assert (created["latestVersion"], created["publishedVersion"], created["wordCount"]) == (0, None, 0)
+    assert (created["publishedAt"], created["lastPublishedAt"], created["hasUnpublishedChanges"]) == (None, None, False)
+    assert created["createdAt"] == created["updatedAt"]
+    assert draft_status == 200
+    assert set(draft) == DRAFT_FIELDS
+    assert (draft["body"], draft["version"]) == ("", 0)
+    assert (with_body["displayOrder"], with_body["latestVersion"], with_body["wordCount"]) == (2, 1, 2)
+
+
+@pytest.mark.parametrize(
+    ("body", "field"),
+    [({"title": " "}, "title"), ({"title": None}, "title"), ({"body": 5}, "body"), ({"body": "x" * 500_001}, "body")],
+)
+def test_create_chapter_rejects_invalid_fields(body: dict[str, object], field: str) -> None:
+    status, response = _send("POST", "/manuscripts/novel-004/chapters", roles=EDITOR_ROLES, body=body)
+
+    assert status == 400
+    assert (response["error"], response["field"]) == ("validation_error", field)
+
+
+def test_draft_saves_coalesce_and_keep_readers_on_the_published_text() -> None:
+    _, created = _send("POST", "/manuscripts/novel-004/chapters", roles=EDITOR_ROLES, body={"title": "Opening"})
+    path = _chapter_path(created["chapterId"])
+    first_status, first = _send("PUT", path, roles=EDITOR_ROLES, body={"title": "Prologue", "body": "First text"})
+    _, second = _send("PUT", path, roles=EDITOR_ROLES, body={"body": "First text, longer"})
+    publish_status, published = _send("POST", path + "/publish", roles=EDITOR_ROLES)
+    _, edited = _send("PUT", path, roles=EDITOR_ROLES, body={"body": "Half-finished"})
+    reader_status, reader_view = _send("GET", f"/novels/novel-004/chapters/{created['chapterId']}")
+    _, republished = _send("POST", path + "/publish", roles=EDITOR_ROLES)
+    _, reader_after = _send("GET", f"/novels/novel-004/chapters/{created['chapterId']}")
+    _, versions = _send("GET", path + "/versions", roles=EDITOR_ROLES)
+
+    assert first_status == 200
+    assert set(first) == DRAFT_FIELDS
+    assert (first["title"], first["version"], second["version"], second["title"]) == ("Prologue", 1, 1, "Prologue")
+    assert second["updatedAt"] >= first["updatedAt"]
+    assert publish_status == 200
+    assert set(published) == MANUSCRIPT_CHAPTER_FIELDS
+    assert (published["status"], published["publishedVersion"], published["hasUnpublishedChanges"]) == ("published", 1, False)
+    assert published["publishedAt"] == published["lastPublishedAt"] is not None
+    assert (edited["version"], edited["hasUnpublishedChanges"], edited["publishedVersion"]) == (2, True, 1)
+    assert reader_status == 200
+    assert set(reader_view) == READER_CHAPTER_FIELDS
+    assert (reader_view["title"], reader_view["body"], reader_view["version"]) == ("Prologue", "First text, longer", 1)
+    assert (republished["publishedVersion"], republished["hasUnpublishedChanges"]) == (2, False)
+    assert republished["publishedAt"] == published["publishedAt"]
+    assert reader_after["body"] == "Half-finished"
+    assert [item["version"] for item in versions["items"]] == [2, 1]
+    assert {"createdAt", "updatedAt", "createdBy"} <= set(versions["items"][0])
+
+
+@pytest.mark.parametrize(
+    ("body", "field"),
+    [
+        ({}, "body"),
+        ({"title": "Only a title"}, "body"),
+        ({"body": None}, "body"),
+        ({"body": "Text", "title": ""}, "title"),
+        ({"body": "Text", "baseUpdatedAt": 5}, "baseUpdatedAt"),
+    ],
+)
+def test_draft_save_rejects_invalid_fields(body: dict[str, object], field: str) -> None:
+    _, created = _send("POST", "/manuscripts/novel-004/chapters", roles=EDITOR_ROLES)
+
+    status, response = _send("PUT", _chapter_path(created["chapterId"]), roles=EDITOR_ROLES, body=body)
+
+    assert status == 400
+    assert (response["error"], response["field"]) == ("validation_error", field)
+
+
+def test_empty_draft_saves_are_allowed_and_a_stale_base_returns_conflict() -> None:
+    _, created = _send("POST", "/manuscripts/novel-004/chapters", roles=EDITOR_ROLES, body={"body": "Text"})
+    path = _chapter_path(created["chapterId"])
+    empty_status, emptied = _send("PUT", path, roles=EDITOR_ROLES, body={"body": "", "baseUpdatedAt": created["updatedAt"]})
+    stale_status, stale = _send("PUT", path, roles=EDITOR_ROLES, body={"body": "Other tab", "baseUpdatedAt": created["updatedAt"]})
+    fresh_status, _ = _send("PUT", path, roles=EDITOR_ROLES, body={"body": "This tab", "baseUpdatedAt": emptied["updatedAt"]})
+
+    assert empty_status == 200
+    assert (emptied["body"], emptied["wordCount"]) == ("", 0)
+    assert stale_status == 409
+    assert stale["error"] == "conflict"
+    assert fresh_status == 200
+
+
+def test_publish_requires_a_body_and_republishing_without_changes_is_a_no_op() -> None:
+    _, created = _send("POST", "/manuscripts/novel-004/chapters", roles=EDITOR_ROLES)
+    empty_status, empty = _send("POST", _chapter_path(created["chapterId"], "/publish"), roles=EDITOR_ROLES)
+    first_status, first = _send("POST", _chapter_path("novel-001-chapter-1", "/publish", "novel-001"), roles=EDITOR_ROLES)
+    _, second = _send("POST", _chapter_path("novel-001-chapter-1", "/publish", "novel-001"), roles=EDITOR_ROLES)
+
+    assert empty_status == 400
+    assert (empty["error"], empty["field"]) == ("validation_error", "body")
+    assert first_status == 200
+    assert first == second
+    assert (first["publishedVersion"], first["hasUnpublishedChanges"]) == (1, False)
+
+
+def test_unpublish_hides_the_chapter_from_readers_and_keeps_the_draft() -> None:
+    path = _chapter_path("novel-001-chapter-1", novel_id="novel-001")
+    status, hidden = _send("POST", path + "/unpublish", roles=EDITOR_ROLES)
+    reader_status, _ = _send("GET", "/novels/novel-001/chapters/novel-001-chapter-1")
+    book_status, _ = _send("GET", "/novels/novel-001")
+    _, draft = _send("GET", path, roles=EDITOR_ROLES)
+    _, again = _send("POST", path + "/unpublish", roles=EDITOR_ROLES)
+    _, republished = _send("POST", path + "/publish", roles=EDITOR_ROLES)
+    reader_after, _ = _send("GET", "/novels/novel-001/chapters/novel-001-chapter-1")
+
+    assert status == 200
+    assert (hidden["status"], hidden["publishedVersion"], hidden["latestVersion"]) == ("draft", None, 1)
+    assert hidden["publishedAt"] is not None
+    assert (reader_status, book_status) == (404, 404)
+    assert draft["body"] == "The opening chapter of The Glass Compass."
+    assert again == hidden
+    assert republished["status"] == "published"
+    assert reader_after == 200
+
+
+def test_patch_renames_a_chapter_and_readers_see_the_new_title() -> None:
+    path = _chapter_path("novel-001-chapter-1", novel_id="novel-001")
+    status, renamed = _send("PATCH", path, roles=EDITOR_ROLES, body={"title": "Prologue"})
+    invalid_status, invalid = _send("PATCH", path, roles=EDITOR_ROLES, body={"title": ""})
+    missing_status, missing = _send("PATCH", path, roles=EDITOR_ROLES, body={})
+    _, listed = _send("GET", "/novels/novel-001/chapters")
+    _, reader_view = _send("GET", "/novels/novel-001/chapters/novel-001-chapter-1")
+
+    assert status == 200
+    assert set(renamed) == MANUSCRIPT_CHAPTER_FIELDS
+    assert (renamed["title"], renamed["hasUnpublishedChanges"]) == ("Prologue", False)
+    assert (invalid_status, invalid["field"], missing_status, missing["field"]) == (400, "title", 400, "title")
+    assert listed["items"][0]["title"] == reader_view["title"] == "Prologue"
+
+
+def test_reorder_applies_an_exact_permutation() -> None:
+    ids = [_send("POST", "/manuscripts/novel-004/chapters", roles=EDITOR_ROLES, body={"title": t})[1]["chapterId"] for t in "ABC"]
+    status, reordered = _send("PUT", "/manuscripts/novel-004/chapters/order", roles=EDITOR_ROLES, body={"chapterIds": [ids[2], ids[0], ids[1]]})
+    invalid = [
+        _send("PUT", "/manuscripts/novel-004/chapters/order", roles=EDITOR_ROLES, body=body)
+        for body in ({"chapterIds": ids[:2]}, {"chapterIds": [*ids, ids[0]]}, {"chapterIds": [ids[0], ids[1], "x"]}, {"chapterIds": "a"}, {})
+    ]
+    _, listed = _send("GET", "/manuscripts/novel-004/chapters", roles=EDITOR_ROLES)
+
+    assert status == 200
+    assert [(item["chapterId"], item["displayOrder"]) for item in reordered["items"]] == [(ids[2], 1), (ids[0], 2), (ids[1], 3)]
+    assert all(set(item) == MANUSCRIPT_CHAPTER_FIELDS for item in reordered["items"])
+    assert [(code, body["field"]) for code, body in invalid] == [(400, "chapterIds")] * 5
+    assert [item["chapterId"] for item in listed["items"]] == [ids[2], ids[0], ids[1]]
+
+
+def test_delete_chapter_returns_no_content_and_compacts_the_order() -> None:
+    ids = [_send("POST", "/manuscripts/novel-004/chapters", roles=EDITOR_ROLES, body={"title": t, "body": t})[1]["chapterId"] for t in "ABC"]
+    status, body = _send("DELETE", _chapter_path(ids[1]), roles=EDITOR_ROLES)
+    gone_status, _ = _send("GET", _chapter_path(ids[1]), roles=EDITOR_ROLES)
+    again_status, _ = _send("DELETE", _chapter_path(ids[1]), roles=EDITOR_ROLES)
+    _, listed = _send("GET", "/manuscripts/novel-004/chapters", roles=EDITOR_ROLES)
+
+    assert (status, body) == (204, None)
+    assert (gone_status, again_status) == (404, 404)
+    assert [(item["chapterId"], item["displayOrder"]) for item in listed["items"]] == [(ids[0], 1), (ids[2], 2)]
+
+
+def test_delete_manuscript_removes_the_novel_its_chapters_and_favorites() -> None:
+    _send("PUT", "/library/novel-001/favorite", user_id="reader-1")
+    _send("PUT", "/library/novel-002/favorite", user_id="reader-1")
+    other_status, _ = _send("DELETE", "/manuscripts/novel-001", roles=EDITOR_ROLES, user_id="user-2")
+    status, body = _send("DELETE", "/manuscripts/novel-001", roles=EDITOR_ROLES)
+    manuscript_status, _ = _send("GET", "/manuscripts/novel-001", roles=EDITOR_ROLES)
+    chapters_status, _ = _send("GET", "/manuscripts/novel-001/chapters", roles=EDITOR_ROLES)
+    reader_status, _ = _send("GET", "/novels/novel-001/chapters/novel-001-chapter-1")
+    _, library = _send("GET", "/library", user_id="reader-1")
+
+    assert other_status == 404
+    assert (status, body) == (204, None)
+    assert (manuscript_status, chapters_status, reader_status) == (404, 404, 404)
+    assert [item["novel"]["id"] for item in library["items"]] == ["novel-002"]
+
+
+def test_public_version_history_route_is_gone() -> None:
+    status, body = _send("GET", "/novels/novel-001/chapters/novel-001-chapter-1/versions")
+
+    assert status == 404
+    assert body["error"] == "not_found"

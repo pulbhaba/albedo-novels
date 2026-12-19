@@ -8,7 +8,10 @@ from sqlalchemy import create_engine, inspect
 from sqlalchemy.orm import sessionmaker
 
 from albedo_novels_core.domain.metadata import DEFAULT_GENRES
-from albedo_novels_core.domain.models import CompletionStatus, NovelId
+from albedo_novels_core.application import ChapterContentUseCases
+from albedo_novels_core.domain.models import ChapterContent, ChapterId, CompletionStatus, NovelId, UserContext, UserId
+from albedo_novels_infrastructure.composition import backfill_legacy_chapter_versions
+from albedo_novels_infrastructure.persistence.in_memory import InMemoryContentStorage
 from albedo_novels_infrastructure.persistence.migrations import MIGRATIONS, Migration, run_migrations
 from albedo_novels_infrastructure.persistence.sqlalchemy import (
     Base,
@@ -191,3 +194,55 @@ def test_a_failing_migration_is_not_recorded_and_stops_later_ones(tmp_path) -> N
         assert applied == ["a"]
     finally:
         engine.dispose()
+
+
+def test_chapter_lifecycle_migration_backfills_existing_chapters(legacy_url: str) -> None:
+    engine = create_engine(legacy_url)
+    try:
+        # Bring the old database to the schema just before 0006 and publish one chapter there.
+        assert run_migrations(engine, MIGRATIONS[:5]) == ALL_VERSIONS[:5]
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE chapters SET status = 'published', published_at = '2026-01-04' WHERE id = 'c-1'"
+            )
+
+        assert run_migrations(engine) == ["0006"]
+        _assert_matches_models(engine)
+        with engine.connect() as connection:
+            rows = connection.exec_driver_sql(
+                "SELECT id, created_at, updated_at, last_published_at, word_count, published_version, latest_version"
+                " FROM chapters ORDER BY id"
+            ).all()
+        assert [tuple(row) for row in rows] == [
+            ("c-1", "2026-01-01", "2026-01-04", "2026-01-04", 0, None, None),
+            ("c-2", "2026-01-01", "2026-01-05", None, 0, None, None),
+        ]
+        assert run_migrations(engine) == []
+
+        # Bodies live in content storage. Readers derive the versions without
+        # writing; the backfill persists them, once.
+        sessions = sessionmaker(bind=engine, expire_on_commit=False)
+        content = InMemoryContentStorage()
+        for version in (1, 2):
+            content.save(ChapterContent(NovelId("n-old"), ChapterId("c-1"), version, f"Text v{version}", "2026-01-02", UserId("writer-1")))
+        reader = UserContext(UserId("reader-1"), frozenset({"ROLE_USER"}))
+        published = ChapterContentUseCases(
+            SqlAlchemyNovelRepository(sessions), content, _Clock(), SqlAlchemyChapterRepository(sessions)
+        ).get_published(reader, NovelId("n-old"), ChapterId("c-1"))
+        assert (published.content.version, published.content.body) == (2, "Text v2")
+        assert SqlAlchemyChapterRepository(sessions).get(NovelId("n-old"), ChapterId("c-1")).needs_reconciliation
+
+        assert backfill_legacy_chapter_versions(sessions, content) == 2
+        assert backfill_legacy_chapter_versions(sessions, content) == 0
+        stored = SqlAlchemyChapterRepository(sessions).get(NovelId("n-old"), ChapterId("c-1"))
+        assert (stored.latest_version, stored.published_version, stored.word_count) == (2, 2, 2)
+        assert not stored.has_unpublished_changes
+        unpublished = SqlAlchemyChapterRepository(sessions).get(NovelId("n-old"), ChapterId("c-2"))
+        assert (unpublished.latest_version, unpublished.published_version, unpublished.title) == (0, None, "Second")
+    finally:
+        engine.dispose()
+
+
+class _Clock:
+    def utcnow_iso(self) -> str:
+        return "2026-12-20T00:00:00+00:00"

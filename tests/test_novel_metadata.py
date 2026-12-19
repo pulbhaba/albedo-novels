@@ -23,7 +23,6 @@ from albedo_novels_core.domain.metadata import (
 )
 from albedo_novels_core.domain.models import (
     MAX_DISPLAY_NAME_LENGTH,
-    ChapterContent,
     CompletionStatus,
     LibraryEntry,
     NovelStatus,
@@ -230,11 +229,9 @@ def test_update_replaces_only_the_given_fields() -> None:
 def test_publishing_chapters_derives_counts_and_bumps_the_novel_update_time() -> None:
     novels, chapters, content, library = _world()
     created = novels.create_novel(EDITOR, CreateNovelCommand("Title", EDITOR.user_id)).novel
-    first = chapters.create_chapter(EDITOR, created.id, "One")
-    second = chapters.create_chapter(EDITOR, created.id, "Two")
+    first = chapters.create_chapter(EDITOR, created.id, "One", "Text")
+    second = chapters.create_chapter(EDITOR, created.id, "Two", "Text")
     chapters.create_chapter(EDITOR, created.id, "Three")
-    for chapter in (first, second):
-        content.save(ChapterContent(created.id, chapter.chapter_id, 1, "Text", "2026-09-01", EDITOR.user_id))
 
     published_first = chapters.publish_chapter(EDITOR, created.id, first.chapter_id)
     after_first = novels.get_manuscript(EDITOR, created.id)
@@ -258,8 +255,7 @@ def test_publishing_chapters_derives_counts_and_bumps_the_novel_update_time() ->
 def test_list_manuscripts_and_library_carry_figures() -> None:
     novels, chapters, content, library = _world()
     created = novels.create_novel(EDITOR, CreateNovelCommand("Title", EDITOR.user_id)).novel
-    chapter = chapters.create_chapter(EDITOR, created.id, "One")
-    content.save(ChapterContent(created.id, chapter.chapter_id, 1, "Text", "2026-09-01", EDITOR.user_id))
+    chapter = chapters.create_chapter(EDITOR, created.id, "One", "Text")
     chapters.publish_chapter(EDITOR, created.id, chapter.chapter_id)
     novels.add_favorite(READER, created.id)
 

@@ -53,14 +53,14 @@ def test_application_returns_404_for_unknown_paths() -> None:
 def test_application_returns_405_with_allowed_methods_for_known_paths() -> None:
     application = HttpApplication(_Authenticator(), {})
 
-    response = application.handle(HttpRequest("DELETE", "/manuscripts/novel-123"))
+    response = application.handle(HttpRequest("PUT", "/manuscripts/novel-123"))
 
     assert response.status_code == 405
     assert response.body == {
         "error": "method_not_allowed",
-        "message": "Method DELETE is not allowed for this route.",
+        "message": "Method PUT is not allowed for this route.",
     }
-    assert response.headers == {"Allow": "GET, PATCH"}
+    assert response.headers == {"Allow": "DELETE, GET, PATCH"}
 
 
 def test_route_matching_extracts_named_parameter_from_suffixed_path() -> None:

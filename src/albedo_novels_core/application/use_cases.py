@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from typing import Sequence
 
@@ -14,15 +15,17 @@ from albedo_novels_core.application.ports import (
     LibraryRepository,
     NovelQueries,
     NovelRepository,
+    UnitOfWork,
 )
 from albedo_novels_core.domain.catalog import DEFAULT_CATALOG_SORT, CatalogQuery, CatalogSort
-from albedo_novels_core.domain.metadata import DEFAULT_GENRES, require_known_genres
+from albedo_novels_core.domain.metadata import DEFAULT_GENRES, ValidationError, require_known_genres
 from albedo_novels_core.domain.models import (
     Chapter,
     ChapterContent,
     ChapterContentMetadata,
     ChapterId,
     CompletionStatus,
+    DEFAULT_CHAPTER_TITLE,
     Genre,
     LibraryEntry,
     LibraryNovel,
@@ -33,6 +36,7 @@ from albedo_novels_core.domain.models import (
     NovelSummary,
     UserContext,
     UserId,
+    count_words,
     normalize_isbn,
 )
 
@@ -153,8 +157,12 @@ class NovelUseCases:
         chapters: ChapterRepository | None = None,
         queries: NovelQueries | None = None,
         genres: GenreRepository | None = None,
+        content: ContentStoragePort | None = None,
+        uow: UnitOfWork | None = None,
     ) -> None:
         self._novels = novels
+        self._content = content
+        self._uow = uow if uow is not None else NoTransaction()
         self._library = library
         self._ids = ids
         self._clock = clock
@@ -214,6 +222,23 @@ class NovelUseCases:
             last_modified_user_id=user.user_id,
         )
         return self._with_stats(self._novels.save(updated))
+
+    def delete_manuscript(self, user: UserContext, novel_id: NovelId) -> None:
+        """Delete an owned novel with its chapters, chapter content, and favorites.
+
+        Metadata is removed in one transaction first; content storage is
+        cleaned up afterwards, so a failure there leaves only unreachable
+        content behind.
+        """
+        _require_editor(user)
+        _load_owned_novel(self._novels, user, novel_id)
+        with self._uow.atomic():
+            if self._chapters is not None:
+                self._chapters.delete_by_novel(novel_id)
+            self._library.delete_by_novel(novel_id)
+            self._novels.delete(novel_id)
+        if self._content is not None:
+            self._content.delete_novel(novel_id)
 
     def add_favorite(self, user: UserContext, novel_id: NovelId) -> LibraryEntry:
         _require_reader(user)
@@ -304,8 +329,164 @@ class NovelUseCases:
             require_known_genres(slugs, self._genres.list_genres(), field)
 
 
+class NoTransaction:
+    """A unit of work for stores without transactions: runs the block as is."""
+
+    def atomic(self) -> AbstractContextManager[None]:
+        return nullcontext()
+
+
+@dataclass(frozen=True)
+class SaveDraftCommand:
+    """A working-draft save; ``title`` ``None`` keeps the current title.
+
+    ``base_updated_at`` is the chapter ``updatedAt`` the client last loaded;
+    when given and stale, the save is rejected with a conflict.
+    """
+
+    body: str
+    title: str | None = None
+    base_updated_at: str | None = None
+
+
+@dataclass(frozen=True)
+class ChapterDraft:
+    """The author's working draft: chapter metadata plus the latest body."""
+
+    chapter: Chapter
+    body: str
+
+
+@dataclass(frozen=True)
+class PublishedChapter:
+    """What readers get: chapter metadata plus the published body version."""
+
+    chapter: Chapter
+    content: ChapterContent
+
+
+def _get_chapter(
+    chapters: ChapterRepository | None,
+    novel_id: NovelId,
+    chapter_id: ChapterId,
+    for_update: bool = False,
+) -> Chapter:
+    chapter = chapters.get(novel_id, chapter_id, for_update) if chapters is not None else None
+    if chapter is None:
+        raise NotFoundError("Chapter was not found.")
+    return chapter
+
+
+def _derived_versions(content: ContentStoragePort | None, chapter: Chapter) -> Chapter:
+    """Version tracking for a chapter stored before it existed, computed without writing.
+
+    The latest stored body becomes the working draft; a published chapter
+    publishes that version, which is what readers were already shown.
+    """
+    if not chapter.needs_reconciliation:
+        return chapter
+    latest = content.get_latest(chapter.novel_id, chapter.chapter_id) if content is not None else None
+    version = latest.version if latest is not None else 0
+    return replace(
+        chapter,
+        latest_version=version,
+        published_version=version if chapter.is_published else chapter.published_version,
+        word_count=count_words(latest.body) if latest is not None else 0,
+    )
+
+
+def _read_view(chapters: ChapterRepository, content: ContentStoragePort | None, chapter: Chapter) -> Chapter:
+    """The chapter as read paths see it; read paths never write.
+
+    For a legacy chapter the versions are derived from content storage. A
+    writer persists the versions in a committed transaction before it stores
+    any newer body, so if a newer body was seen, the re-read row is already
+    reconciled and its stored versions win over the derived ones.
+    """
+    if not chapter.needs_reconciliation:
+        return chapter
+    derived = _derived_versions(content, chapter)
+    current = chapters.get(chapter.novel_id, chapter.chapter_id)
+    if current is not None and not current.needs_reconciliation:
+        return current
+    return derived
+
+
+def reconcile_chapter_versions(
+    chapters: ChapterRepository,
+    content: ContentStoragePort | None,
+    uow: UnitOfWork,
+    novel_id: NovelId,
+    chapter_id: ChapterId,
+) -> bool:
+    """Persist version tracking for one legacy chapter; return whether it changed.
+
+    Runs in its own transaction under the chapter row lock and re-checks after
+    locking. Only the version columns and word count are written, and only
+    while ``latest_version`` is still unset, so it never overwrites other
+    changes and is safe to repeat. Call it outside any other unit of work so
+    it commits before a newer body is stored.
+    """
+    with uow.atomic():
+        chapter = chapters.get(novel_id, chapter_id, for_update=True)
+        if chapter is None or not chapter.needs_reconciliation:
+            return False
+        derived = _derived_versions(content, chapter)
+        return chapters.initialize_versions(
+            novel_id,
+            chapter_id,
+            derived.latest_version or 0,
+            derived.published_version,
+            derived.word_count,
+        )
+
+
+def backfill_chapter_versions(
+    chapters: ChapterRepository,
+    content: ContentStoragePort | None,
+    uow: UnitOfWork | None = None,
+    batch_size: int = 100,
+) -> int:
+    """Reconcile every legacy chapter; return how many were updated. Idempotent."""
+    unit = uow if uow is not None else NoTransaction()
+    updated = 0
+    seen: set[tuple[NovelId, ChapterId]] = set()
+    while True:
+        pending = [
+            chapter
+            for chapter in chapters.list_unreconciled(batch_size)
+            if (chapter.novel_id, chapter.chapter_id) not in seen
+        ]
+        if not pending:
+            return updated
+        for chapter in pending:
+            seen.add((chapter.novel_id, chapter.chapter_id))
+            if reconcile_chapter_versions(chapters, content, unit, chapter.novel_id, chapter.chapter_id):
+                updated += 1
+
+
+def _ensure_reconciled(
+    chapters: ChapterRepository,
+    content: ContentStoragePort | None,
+    uow: UnitOfWork,
+    novel_id: NovelId,
+    chapter_id: ChapterId,
+) -> None:
+    """Before a write, persist versions of a legacy chapter in a committed transaction."""
+    chapter = _get_chapter(chapters, novel_id, chapter_id)
+    if chapter.needs_reconciliation:
+        reconcile_chapter_versions(chapters, content, uow, novel_id, chapter_id)
+
+
+def _draft_body(content: ContentStoragePort | None, chapter: Chapter) -> str:
+    if not chapter.latest_version or content is None:
+        return ""
+    stored = content.get_version(chapter.novel_id, chapter.chapter_id, chapter.latest_version)
+    return stored.body if stored is not None else ""
+
+
 class ChapterContentUseCases:
-    """Authorize and coordinate versioned chapter body storage."""
+    """Authorize and coordinate chapter bodies: the working draft and the published version."""
 
     def __init__(
         self,
@@ -313,41 +494,34 @@ class ChapterContentUseCases:
         content: ContentStoragePort,
         clock: Clock,
         chapters: ChapterRepository | None = None,
+        uow: UnitOfWork | None = None,
     ) -> None:
         self._novels = novels
         self._content = content
         self._clock = clock
         self._chapters = chapters
+        self._uow = uow if uow is not None else NoTransaction()
 
-    def get_latest(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> ChapterContent:
-        self._authorize_public_read(user, novel_id, chapter_id)
-        content = self._content.get_latest(novel_id, chapter_id)
+    def get_published(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> PublishedChapter:
+        """The published body of a published chapter; drafts are hidden from readers."""
+        _require_reader(user)
+        novel = self._novels.get(novel_id)
+        if novel is None or novel.status != NovelStatus.PUBLISHED or self._chapters is None:
+            raise NotFoundError("Chapter was not found.")
+        chapter = self._chapters.get(novel_id, chapter_id)
+        if chapter is None or not chapter.is_published:
+            raise NotFoundError("Chapter was not found.")
+        chapter = _read_view(self._chapters, self._content, chapter)
+        version = chapter.visible_published_version
+        content = self._content.get_version(novel_id, chapter_id, version) if version else None
         if content is None:
             raise NotFoundError("Chapter content was not found.")
-        return content
+        return PublishedChapter(chapter, content)
 
-    def get_version(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId, version: int) -> ChapterContent:
-        self._authorize_public_read(user, novel_id, chapter_id)
-        content = self._content.get_version(novel_id, chapter_id, version)
-        if content is None:
-            raise NotFoundError("Chapter content was not found.")
-        return content
-
-    def list_versions(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> list[ChapterContentMetadata]:
-        self._authorize_public_read(user, novel_id, chapter_id)
-        return self._content.list_versions(novel_id, chapter_id)
-
-    def get_manuscript_latest(
-        self,
-        user: UserContext,
-        novel_id: NovelId,
-        chapter_id: ChapterId,
-    ) -> ChapterContent:
-        self._authorize_manuscript(user, novel_id, chapter_id)
-        content = self._content.get_latest(novel_id, chapter_id)
-        if content is None:
-            raise NotFoundError("Chapter content was not found.")
-        return content
+    def get_draft(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> ChapterDraft:
+        """The working draft; a chapter without a saved body has an empty one."""
+        chapter = self._owned_chapter(user, novel_id, chapter_id)
+        return ChapterDraft(chapter, _draft_body(self._content, chapter))
 
     def get_manuscript_version(
         self,
@@ -356,7 +530,7 @@ class ChapterContentUseCases:
         chapter_id: ChapterId,
         version: int,
     ) -> ChapterContent:
-        self._authorize_manuscript(user, novel_id, chapter_id)
+        self._owned_chapter(user, novel_id, chapter_id)
         content = self._content.get_version(novel_id, chapter_id, version)
         if content is None:
             raise NotFoundError("Chapter content was not found.")
@@ -368,50 +542,71 @@ class ChapterContentUseCases:
         novel_id: NovelId,
         chapter_id: ChapterId,
     ) -> list[ChapterContentMetadata]:
-        self._authorize_manuscript(user, novel_id, chapter_id)
+        self._owned_chapter(user, novel_id, chapter_id)
         return self._content.list_versions(novel_id, chapter_id)
 
-    def write(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId, body: str) -> ChapterContent:
-        self._authorize_manuscript(user, novel_id, chapter_id)
-        current = self._content.get_latest(novel_id, chapter_id)
-        version = current.version + 1 if current is not None else 1
-        return self._content.save(ChapterContent(
-            novel_id=novel_id,
-            chapter_id=chapter_id,
-            version=version,
-            body=body,
-            created_at=self._clock.utcnow_iso(),
-            created_by=user.user_id,
-        ))
+    def save_draft(
+        self,
+        user: UserContext,
+        novel_id: NovelId,
+        chapter_id: ChapterId,
+        command: SaveDraftCommand,
+    ) -> ChapterDraft:
+        """Save the working draft without touching what readers see.
 
-    def _authorize_public_read(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> None:
-        _require_reader(user)
-        novel = self._load_novel(novel_id)
-        if novel.status != NovelStatus.PUBLISHED or self._chapters is None:
-            raise NotFoundError("Chapter was not found.")
-        chapters = self._chapters.list_by_novel(novel_id)
-        chapter = next((item for item in chapters if item.chapter_id == chapter_id), None)
-        if chapter is None or not chapter.is_published:
-            raise NotFoundError("Chapter was not found.")
-
-    def _authorize_manuscript(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> None:
+        Saves coalesce: the latest version is overwritten in place while it is
+        unpublished. A new version starts only when there is no stored body
+        yet or the latest version has been published. An unchanged body
+        writes no content.
+        """
         _require_editor(user)
         _load_owned_novel(self._novels, user, novel_id)
-        if self._chapters is None:
-            raise NotFoundError("Chapter was not found.")
-        chapters = self._chapters.list_by_novel(novel_id)
-        if not any(chapter.chapter_id == chapter_id for chapter in chapters):
-            raise NotFoundError("Chapter was not found.")
+        assert self._chapters is not None
+        _ensure_reconciled(self._chapters, self._content, self._uow, novel_id, chapter_id)
+        with self._uow.atomic():
+            chapter = _get_chapter(self._chapters, novel_id, chapter_id, for_update=True)
+            chapter = _derived_versions(self._content, chapter)
+            if command.base_updated_at is not None and command.base_updated_at != chapter.updated_at:
+                raise ConflictError("The chapter was changed elsewhere; reload it before saving.")
+            now = self._clock.utcnow_iso()
+            latest = chapter.latest_version or 0
+            current = self._content.get_version(novel_id, chapter_id, latest) if latest else None
+            current_body = current.body if current is not None else ""
+            version = latest
+            if command.body != current_body:
+                if chapter.draft_is_frozen:
+                    version = latest + 1
+                    created_at = now
+                else:
+                    created_at = current.created_at if current is not None else now
+                self._content.save(ChapterContent(
+                    novel_id=novel_id,
+                    chapter_id=chapter_id,
+                    version=version,
+                    body=command.body,
+                    created_at=created_at,
+                    created_by=user.user_id,
+                    updated_at=now,
+                ))
+            updated = self._chapters.save(replace(
+                chapter,
+                title=command.title if command.title is not None else chapter.title,
+                latest_version=version,
+                word_count=count_words(command.body),
+                updated_at=now,
+            ))
+        return ChapterDraft(updated, command.body)
 
-    def _load_novel(self, novel_id: NovelId) -> Novel:
-        novel = self._novels.get(novel_id)
-        if novel is None:
-            raise NotFoundError("Novel was not found.")
-        return novel
+    def _owned_chapter(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> Chapter:
+        _require_editor(user)
+        _load_owned_novel(self._novels, user, novel_id)
+        chapter = _get_chapter(self._chapters, novel_id, chapter_id)
+        assert self._chapters is not None
+        return _read_view(self._chapters, self._content, chapter)
 
 
 class ChapterMetadataUseCases:
-    """Authorize and coordinate chapter navigation metadata."""
+    """Authorize and coordinate chapter metadata and the chapter lifecycle."""
 
     def __init__(
         self,
@@ -420,12 +615,14 @@ class ChapterMetadataUseCases:
         ids: IdGenerator,
         content: ContentStoragePort | None = None,
         clock: Clock | None = None,
+        uow: UnitOfWork | None = None,
     ) -> None:
         self._novels = novels
         self._chapters = chapters
         self._ids = ids
         self._content = content
         self._clock = clock
+        self._uow = uow if uow is not None else NoTransaction()
 
     def list_chapters(self, user: UserContext, novel_id: NovelId) -> list[Chapter]:
         _require_reader(user)
@@ -438,43 +635,126 @@ class ChapterMetadataUseCases:
     def list_manuscript_chapters(self, user: UserContext, novel_id: NovelId) -> list[Chapter]:
         _require_editor(user)
         _load_owned_novel(self._novels, user, novel_id)
-        return self._chapters.list_by_novel(novel_id)
+        return [_read_view(self._chapters, self._content, chapter) for chapter in self._chapters.list_by_novel(novel_id)]
 
-    def create_chapter(self, user: UserContext, novel_id: NovelId, title: str) -> Chapter:
+    def create_chapter(
+        self,
+        user: UserContext,
+        novel_id: NovelId,
+        title: str | None = None,
+        body: str = "",
+    ) -> Chapter:
+        """Append a draft chapter; the title defaults and the body may be empty."""
         _require_editor(user)
         _load_owned_novel(self._novels, user, novel_id)
-
-        existing = self._chapters.list_by_novel(novel_id)
-        chapter = Chapter(
+        now = self._now()
+        chapter_id = ChapterId(self._ids.new_id())
+        version = 0
+        if body:
+            self._require_content().save(ChapterContent(
+                novel_id=novel_id,
+                chapter_id=chapter_id,
+                version=1,
+                body=body,
+                created_at=now,
+                created_by=user.user_id,
+                updated_at=now,
+            ))
+            version = 1
+        return self._chapters.create(Chapter(
             novel_id=novel_id,
-            chapter_id=ChapterId(self._ids.new_id()),
-            title=title,
-            display_order=max((item.display_order for item in existing), default=0) + 1,
-        )
-        return self._chapters.save(chapter)
+            chapter_id=chapter_id,
+            title=title if title is not None else DEFAULT_CHAPTER_TITLE,
+            display_order=0,
+            created_at=now,
+            updated_at=now,
+            word_count=count_words(body),
+            latest_version=version,
+        ))
+
+    def rename_chapter(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId, title: str) -> Chapter:
+        """Change the title; titles are not versioned, so readers see it at once."""
+        _require_editor(user)
+        _load_owned_novel(self._novels, user, novel_id)
+        _ensure_reconciled(self._chapters, self._content, self._uow, novel_id, chapter_id)
+        with self._uow.atomic():
+            chapter = _get_chapter(self._chapters, novel_id, chapter_id, for_update=True)
+            chapter = _derived_versions(self._content, chapter)
+            return self._chapters.save(replace(chapter, title=title, updated_at=self._now()))
 
     def publish_chapter(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> Chapter:
-        _require_editor(user)
-        novel = _load_owned_novel(self._novels, user, novel_id)
-        chapters = self._chapters.list_by_novel(novel_id)
-        chapter = next((item for item in chapters if item.chapter_id == chapter_id), None)
-        if chapter is None:
-            raise NotFoundError("Chapter was not found.")
-        if chapter.is_published:
-            raise ConflictError("Chapter is already published.")
-        if self._content is None or self._clock is None:
-            raise RuntimeError("Chapter publication dependencies are not configured.")
-        if self._content.get_latest(novel_id, chapter_id) is None:
-            raise ConflictError("Save chapter content before publishing it.")
+        """Publish the working draft, or publish pending changes of a published chapter.
 
-        # Publishing any chapter makes the book public and counts as a novel
-        # update, so catalog "updated" ordering and updatedAt move together.
-        now = self._clock.utcnow_iso()
-        if novel.status != NovelStatus.PUBLISHED:
-            self._novels.save(novel.publish(updated_at=now, last_modified_user_id=user.user_id))
-        else:
-            self._novels.save(novel.touch(updated_at=now, last_modified_user_id=user.user_id))
-        return self._chapters.save(chapter.publish(published_at=now))
+        The first published chapter publishes the novel; every publication
+        bumps the novel's ``updatedAt``. Publishing with nothing pending
+        changes nothing.
+        """
+        _require_editor(user)
+        _load_owned_novel(self._novels, user, novel_id)
+        content = self._require_content()
+        _ensure_reconciled(self._chapters, content, self._uow, novel_id, chapter_id)
+        with self._uow.atomic():
+            chapter = _get_chapter(self._chapters, novel_id, chapter_id, for_update=True)
+            # Reload the novel under the chapter lock so a concurrent metadata
+            # edit is not overwritten with a stale copy.
+            novel = _load_owned_novel(self._novels, user, novel_id)
+            chapter = _derived_versions(content, chapter)
+            if not chapter.title.strip():
+                raise ValidationError("title", "Give the chapter a title before publishing it.")
+            if not _draft_body(content, chapter).strip():
+                raise ValidationError("body", "Write the chapter before publishing it.")
+            if chapter.is_published and not chapter.has_unpublished_changes:
+                return chapter
+            now = self._now()
+            if novel.status != NovelStatus.PUBLISHED:
+                self._novels.save(novel.publish(updated_at=now, last_modified_user_id=user.user_id))
+            else:
+                self._novels.save(novel.touch(updated_at=now, last_modified_user_id=user.user_id))
+            return self._chapters.save(chapter.publish(published_at=now))
+
+    def unpublish_chapter(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> Chapter:
+        """Hide a chapter from readers, keeping its content; a draft is left as is."""
+        _require_editor(user)
+        _load_owned_novel(self._novels, user, novel_id)
+        _ensure_reconciled(self._chapters, self._content, self._uow, novel_id, chapter_id)
+        with self._uow.atomic():
+            chapter = _get_chapter(self._chapters, novel_id, chapter_id, for_update=True)
+            chapter = _derived_versions(self._content, chapter)
+            if not chapter.is_published:
+                return chapter
+            return self._chapters.save(chapter.unpublish(updated_at=self._now()))
+
+    def delete_chapter(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> None:
+        """Delete a chapter and its content versions; later chapters move up."""
+        _require_editor(user)
+        _load_owned_novel(self._novels, user, novel_id)
+        _get_chapter(self._chapters, novel_id, chapter_id)
+        self._chapters.delete(novel_id, chapter_id)
+        if self._content is not None:
+            self._content.delete_chapter(novel_id, chapter_id)
+
+    def reorder_chapters(self, user: UserContext, novel_id: NovelId, chapter_ids: Sequence[str]) -> list[Chapter]:
+        """Apply a new order; ``chapter_ids`` must list every chapter exactly once."""
+        _require_editor(user)
+        _load_owned_novel(self._novels, user, novel_id)
+        requested = [ChapterId(chapter_id) for chapter_id in chapter_ids]
+        if len(set(requested)) != len(requested):
+            raise ValidationError("chapterIds", "chapterIds must not contain duplicates.")
+        existing = {chapter.chapter_id for chapter in self._chapters.list_by_novel(novel_id)}
+        if set(requested) != existing:
+            raise ValidationError("chapterIds", "chapterIds must list every chapter of the novel exactly once.")
+        self._chapters.reorder(novel_id, requested)
+        return self.list_manuscript_chapters(user, novel_id)
+
+    def _require_content(self) -> ContentStoragePort:
+        if self._content is None:
+            raise RuntimeError("Chapter content storage is not configured.")
+        return self._content
+
+    def _now(self) -> str:
+        if self._clock is None:
+            raise RuntimeError("A clock is not configured.")
+        return self._clock.utcnow_iso()
 
     def _load_novel(self, novel_id: NovelId) -> Novel:
         novel = self._novels.get(novel_id)

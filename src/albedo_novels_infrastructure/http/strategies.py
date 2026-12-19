@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 import re
 
@@ -13,8 +13,10 @@ from albedo_novels_core.application import (
     ListNovelsQuery,
     NotFoundError,
     NovelUseCases,
+    SaveDraftCommand,
     UpdateNovelCommand,
 )
+from albedo_novels_core.application.use_cases import ChapterDraft, PublishedChapter
 from albedo_novels_core.domain.catalog import DEFAULT_CATALOG_SORT, MAX_CATALOG_QUERY_LENGTH, CatalogSort
 from albedo_novels_core.domain.metadata import (
     ValidationError,
@@ -40,6 +42,7 @@ from albedo_novels_core.domain.models import (
     NovelSummary,
     UserContext,
     UserId,
+    count_words,
 )
 
 from .application import DEFAULT_LIMIT, MAX_LIMIT, HttpRequest, HttpResponse, RequestStrategy
@@ -221,38 +224,6 @@ class ListLibraryStrategy:
         return HttpResponse(200, {"items": [library_novel_to_dict(item) for item in items]})
 
 
-class GetChapterStrategy:
-    def __init__(self, use_cases: ChapterContentUseCases) -> None:
-        self._use_cases = use_cases
-
-    def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
-        assert user is not None
-        try:
-            ids = ChapterIds.from_params(path_params)
-            content = self._use_cases.get_latest(user, ids.novel, ids.chapter)
-        except NotFoundError as error:
-            return _error_response(404, "not_found", error)
-        except ForbiddenError as error:
-            return _error_response(403, "forbidden", error)
-        return HttpResponse(200, chapter_content_to_dict(content))
-
-
-class GetManuscriptChapterStrategy:
-    def __init__(self, use_cases: ChapterContentUseCases) -> None:
-        self._use_cases = use_cases
-
-    def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
-        assert user is not None
-        try:
-            ids = ChapterIds.from_params(path_params)
-            content = self._use_cases.get_manuscript_latest(user, ids.novel, ids.chapter)
-        except NotFoundError as error:
-            return _error_response(404, "not_found", error)
-        except ForbiddenError as error:
-            return _error_response(403, "forbidden", error)
-        return HttpResponse(200, chapter_content_to_dict(content))
-
-
 class ListChaptersStrategy:
     def __init__(self, use_cases: ChapterMetadataUseCases) -> None:
         self._use_cases = use_cases
@@ -269,108 +240,105 @@ class ListChaptersStrategy:
         return HttpResponse(200, {"items": [chapter_to_dict(item) for item in chapters]})
 
 
-class ListManuscriptChaptersStrategy:
-    def __init__(self, use_cases: ChapterMetadataUseCases) -> None:
-        self._use_cases = use_cases
+Action = Callable[[HttpRequest, UserContext, Mapping[str, str]], HttpResponse]
+
+
+class UseCaseStrategy:
+    """Run one endpoint action and map core errors to the shared error bodies."""
+
+    def __init__(self, action: Action) -> None:
+        self._action = action
 
     def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
         assert user is not None
         try:
-            chapters = self._use_cases.list_manuscript_chapters(user, NovelId(path_params["novel_id"]))
-        except NotFoundError as error:
-            return _error_response(404, "not_found", error)
-        except ForbiddenError as error:
-            return _error_response(403, "forbidden", error)
-        return HttpResponse(200, {"items": [chapter_to_dict(item) for item in chapters]})
-
-
-class CreateChapterStrategy:
-    def __init__(self, use_cases: ChapterMetadataUseCases) -> None:
-        self._use_cases = use_cases
-
-    def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
-        title, error = _chapter_title(request.body)
-        if error is not None:
-            return _validation_error(error)
-        assert title is not None
-        assert user is not None
-        try:
-            chapter = self._use_cases.create_chapter(user, NovelId(path_params["novel_id"]), title)
-        except NotFoundError as error:
-            return _error_response(404, "not_found", error)
-        except ForbiddenError as error:
-            return _error_response(403, "forbidden", error)
-        return HttpResponse(201, chapter_to_dict(chapter))
-
-
-class ListChapterVersionsStrategy:
-    def __init__(self, use_cases: ChapterContentUseCases) -> None:
-        self._use_cases = use_cases
-
-    def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
-        assert user is not None
-        ids = ChapterIds.from_params(path_params)
-        try:
-            versions = self._use_cases.list_versions(user, ids.novel, ids.chapter)
-        except NotFoundError as error:
-            return _error_response(404, "not_found", error)
-        except ForbiddenError as error:
-            return _error_response(403, "forbidden", error)
-        return HttpResponse(200, {"items": [chapter_metadata_to_dict(item) for item in versions]})
-
-
-class ListManuscriptChapterVersionsStrategy:
-    def __init__(self, use_cases: ChapterContentUseCases) -> None:
-        self._use_cases = use_cases
-
-    def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
-        assert user is not None
-        ids = ChapterIds.from_params(path_params)
-        try:
-            versions = self._use_cases.list_manuscript_versions(user, ids.novel, ids.chapter)
-        except NotFoundError as error:
-            return _error_response(404, "not_found", error)
-        except ForbiddenError as error:
-            return _error_response(403, "forbidden", error)
-        return HttpResponse(200, {"items": [chapter_metadata_to_dict(item) for item in versions]})
-
-
-class WriteChapterStrategy:
-    def __init__(self, use_cases: ChapterContentUseCases) -> None:
-        self._use_cases = use_cases
-
-    def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
-        body, error = _chapter_body(request.body)
-        if error is not None:
-            return _validation_error(error)
-        assert body is not None
-        assert user is not None
-        ids = ChapterIds.from_params(path_params)
-        try:
-            content = self._use_cases.write(user, ids.novel, ids.chapter, body)
-        except NotFoundError as error:
-            return _error_response(404, "not_found", error)
-        except ForbiddenError as error:
-            return _error_response(403, "forbidden", error)
-        return HttpResponse(201, chapter_content_to_dict(content))
-
-
-class PublishChapterStrategy:
-    def __init__(self, use_cases: ChapterMetadataUseCases) -> None:
-        self._use_cases = use_cases
-
-    def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
-        assert user is not None
-        ids = ChapterIds.from_params(path_params)
-        try:
-            chapter = self._use_cases.publish_chapter(user, ids.novel, ids.chapter)
+            return self._action(request, user, path_params)
+        except ValidationError as error:
+            return _field_error(error)
         except NotFoundError as error:
             return _error_response(404, "not_found", error)
         except ForbiddenError as error:
             return _error_response(403, "forbidden", error)
         except ConflictError as error:
             return _error_response(409, "conflict", error)
-        return HttpResponse(200, chapter_to_dict(chapter))
+
+
+def _chapter_strategies(
+    content: ChapterContentUseCases | None,
+    chapters: ChapterMetadataUseCases | None,
+) -> dict[str, RequestStrategy]:
+    actions: dict[str, Action] = {}
+    if content is not None:
+        def get_chapter(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+            ids = ChapterIds.from_params(params)
+            return HttpResponse(200, published_chapter_to_dict(content.get_published(user, ids.novel, ids.chapter)))
+
+        def get_draft(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+            ids = ChapterIds.from_params(params)
+            return HttpResponse(200, chapter_draft_to_dict(content.get_draft(user, ids.novel, ids.chapter)))
+
+        def save_draft(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+            ids = ChapterIds.from_params(params)
+            command = _save_draft_command(request.body)
+            return HttpResponse(200, chapter_draft_to_dict(content.save_draft(user, ids.novel, ids.chapter, command)))
+
+        def list_versions(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+            ids = ChapterIds.from_params(params)
+            versions = content.list_manuscript_versions(user, ids.novel, ids.chapter)
+            return HttpResponse(200, {"items": [chapter_metadata_to_dict(item) for item in versions]})
+
+        actions.update({
+            "get_chapter": get_chapter,
+            "get_manuscript_chapter": get_draft,
+            "write_manuscript_chapter": save_draft,
+            "list_manuscript_chapter_versions": list_versions,
+        })
+    if chapters is not None:
+        def list_manuscript_chapters(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+            items = chapters.list_manuscript_chapters(user, NovelId(params["novel_id"]))
+            return HttpResponse(200, {"items": [manuscript_chapter_to_dict(item) for item in items]})
+
+        def create_chapter(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+            title, body = _create_chapter_fields(request.body)
+            chapter = chapters.create_chapter(user, NovelId(params["novel_id"]), title, body)
+            return HttpResponse(201, manuscript_chapter_to_dict(chapter))
+
+        def rename_chapter(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+            ids = ChapterIds.from_params(params)
+            title = parse_title(_object_body(request.body).get("title"))
+            return HttpResponse(200, manuscript_chapter_to_dict(chapters.rename_chapter(user, ids.novel, ids.chapter, title)))
+
+        def delete_chapter(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+            ids = ChapterIds.from_params(params)
+            chapters.delete_chapter(user, ids.novel, ids.chapter)
+            return HttpResponse(204, None)
+
+        def reorder_chapters(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+            chapter_ids = _chapter_ids(request.body)
+            items = chapters.reorder_chapters(user, NovelId(params["novel_id"]), chapter_ids)
+            return HttpResponse(200, {"items": [manuscript_chapter_to_dict(item) for item in items]})
+
+        def publish_chapter(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+            ids = ChapterIds.from_params(params)
+            return HttpResponse(200, manuscript_chapter_to_dict(chapters.publish_chapter(user, ids.novel, ids.chapter)))
+
+        def unpublish_chapter(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+            ids = ChapterIds.from_params(params)
+            return HttpResponse(200, manuscript_chapter_to_dict(chapters.unpublish_chapter(user, ids.novel, ids.chapter)))
+
+        actions.update({
+            "list_manuscript_chapters": list_manuscript_chapters,
+            "create_manuscript_chapter": create_chapter,
+            "rename_manuscript_chapter": rename_chapter,
+            "delete_manuscript_chapter": delete_chapter,
+            "reorder_manuscript_chapters": reorder_chapters,
+            "publish_chapter": publish_chapter,
+            "unpublish_chapter": unpublish_chapter,
+        })
+    strategies: dict[str, RequestStrategy] = {name: UseCaseStrategy(action) for name, action in actions.items()}
+    if chapters is not None:
+        strategies["list_chapters"] = ListChaptersStrategy(chapters)
+    return strategies
 
 
 class ChapterIds:
@@ -401,25 +369,10 @@ def build_strategies(
         "add_favorite": AddFavoriteStrategy(use_cases),
         "remove_favorite": RemoveFavoriteStrategy(use_cases),
     }
-    if content_use_cases is not None:
-        strategies.update(
-            {
-                "get_chapter": GetChapterStrategy(content_use_cases),
-                "list_chapter_versions": ListChapterVersionsStrategy(content_use_cases),
-                "get_manuscript_chapter": GetManuscriptChapterStrategy(content_use_cases),
-                "list_manuscript_chapter_versions": ListManuscriptChapterVersionsStrategy(content_use_cases),
-                "write_manuscript_chapter": WriteChapterStrategy(content_use_cases),
-            }
-        )
-    if chapter_use_cases is not None:
-        strategies.update(
-            {
-                "list_chapters": ListChaptersStrategy(chapter_use_cases),
-                "list_manuscript_chapters": ListManuscriptChaptersStrategy(chapter_use_cases),
-                "create_manuscript_chapter": CreateChapterStrategy(chapter_use_cases),
-                "publish_chapter": PublishChapterStrategy(chapter_use_cases),
-            }
-        )
+    strategies["delete_manuscript"] = UseCaseStrategy(
+        lambda request, user, params: _deleted(use_cases.delete_manuscript(user, NovelId(params["novel_id"])))
+    )
+    strategies.update(_chapter_strategies(content_use_cases, chapter_use_cases))
     return strategies
 
 
@@ -427,8 +380,8 @@ def _error_response(status: int, error_name: str, error: Exception) -> HttpRespo
     return HttpResponse(status, {"error": error_name, "message": str(error)})
 
 
-def _validation_error(message: str) -> HttpResponse:
-    return HttpResponse(400, {"error": "validation_error", "message": message})
+def _deleted(_: None) -> HttpResponse:
+    return HttpResponse(204, None)
 
 
 def _field_error(error: ValidationError) -> HttpResponse:
@@ -584,11 +537,8 @@ def library_novel_to_dict(item: LibraryNovel) -> dict[str, Any]:
     return {"novel": novel_to_dict(item.summary), "favoritedAt": item.favorited_at}
 
 
-def chapter_content_to_dict(content: ChapterContent) -> dict[str, Any]:
-    return {**chapter_metadata_to_dict(content.metadata()), "body": content.body}
-
-
 def chapter_to_dict(chapter: Chapter) -> dict[str, Any]:
+    """The reader's chapter list item."""
     return {
         "novelId": chapter.novel_id,
         "chapterId": chapter.chapter_id,
@@ -598,31 +548,99 @@ def chapter_to_dict(chapter: Chapter) -> dict[str, Any]:
     }
 
 
+def manuscript_chapter_to_dict(chapter: Chapter) -> dict[str, Any]:
+    """The author's chapter model."""
+    return {
+        **chapter_to_dict(chapter),
+        "createdAt": chapter.created_at,
+        "updatedAt": chapter.updated_at,
+        "publishedAt": chapter.published_at,
+        "lastPublishedAt": chapter.last_published_at,
+        "wordCount": chapter.word_count,
+        "hasUnpublishedChanges": chapter.has_unpublished_changes,
+        "publishedVersion": chapter.visible_published_version,
+        "latestVersion": chapter.latest_version or 0,
+    }
+
+
+def chapter_draft_to_dict(draft: ChapterDraft) -> dict[str, Any]:
+    """The working draft: the chapter model plus the latest body and its version."""
+    return {
+        **manuscript_chapter_to_dict(draft.chapter),
+        "version": draft.chapter.latest_version or 0,
+        "body": draft.body,
+    }
+
+
+def published_chapter_to_dict(published: PublishedChapter) -> dict[str, Any]:
+    """What readers get: the published body only."""
+    chapter = published.chapter
+    return {
+        "novelId": chapter.novel_id,
+        "chapterId": chapter.chapter_id,
+        "title": chapter.title,
+        "displayOrder": chapter.display_order,
+        "version": published.content.version,
+        "publishedAt": chapter.published_at,
+        "lastPublishedAt": chapter.last_published_at,
+        "wordCount": count_words(published.content.body),
+        "body": published.content.body,
+    }
+
+
 def chapter_metadata_to_dict(content: ChapterContentMetadata) -> dict[str, Any]:
     return {
         "novelId": content.novel_id,
         "chapterId": content.chapter_id,
         "version": content.version,
         "createdAt": content.created_at,
+        "updatedAt": content.saved_at,
         "createdBy": content.created_by,
     }
 
 
-def _chapter_body(body: object) -> tuple[str | None, str | None]:
-    if not isinstance(body, Mapping):
-        return None, "Request body must be a JSON object."
-    content = body.get("body")
-    if not isinstance(content, str) or not content:
-        return None, "body is required and must be a non-empty string."
-    return content, None
+# Upper bound for one chapter body, well inside API Gateway and Lambda limits.
+MAX_CHAPTER_BODY_LENGTH = 500_000
 
 
-def _chapter_title(body: object) -> tuple[str | None, str | None]:
+def _object_body(body: object) -> Mapping[str, object]:
     if not isinstance(body, Mapping):
-        return None, "Request body must be a JSON object."
-    title = body.get("title")
-    if not isinstance(title, str) or not title.strip():
-        return None, "title is required and must be a non-empty string."
-    if len(title) > 255:
-        return None, "title must be 255 characters or fewer."
-    return title, None
+        raise ValidationError("body", "Request body must be a JSON object.")
+    return body
+
+
+def _chapter_body_text(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValidationError("body", "body must be a string; it may be empty.")
+    if len(value) > MAX_CHAPTER_BODY_LENGTH:
+        raise ValidationError("body", f"body must be {MAX_CHAPTER_BODY_LENGTH} characters or fewer.")
+    return value
+
+
+def _create_chapter_fields(body: object) -> tuple[str | None, str]:
+    """``title`` and ``body`` are optional; an absent request body is allowed."""
+    fields = _object_body(body) if body is not None else {}
+    title = parse_title(fields["title"]) if "title" in fields else None
+    text = _chapter_body_text(fields["body"]) if "body" in fields else ""
+    return title, text
+
+
+def _save_draft_command(body: object) -> SaveDraftCommand:
+    fields = _object_body(body)
+    if "body" not in fields:
+        raise ValidationError("body", "body is required; send an empty string for an empty draft.")
+    base = fields.get("baseUpdatedAt")
+    if base is not None and not isinstance(base, str):
+        raise ValidationError("baseUpdatedAt", "baseUpdatedAt must be the chapter's updatedAt string.")
+    return SaveDraftCommand(
+        body=_chapter_body_text(fields["body"]),
+        title=parse_title(fields["title"]) if "title" in fields else None,
+        base_updated_at=base,
+    )
+
+
+def _chapter_ids(body: object) -> list[str]:
+    value = _object_body(body).get("chapterIds")
+    if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
+        raise ValidationError("chapterIds", "chapterIds must be a list of chapter IDs.")
+    return list(value)

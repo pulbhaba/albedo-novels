@@ -4,9 +4,9 @@ import pytest
 
 from albedo_novels_core.application import (
     ChapterMetadataUseCases,
-    ConflictError,
     ForbiddenError,
     NotFoundError,
+    ValidationError,
 )
 from albedo_novels_core.domain.models import (
     Chapter,
@@ -54,7 +54,10 @@ def _novel(status: NovelStatus = NovelStatus.DRAFT) -> Novel:
 
 def _use_cases(status: NovelStatus = NovelStatus.DRAFT) -> tuple[ChapterMetadataUseCases, InMemoryChapterRepository]:
     chapters = InMemoryChapterRepository()
-    return ChapterMetadataUseCases(InMemoryNovelRepository([_novel(status)]), chapters, FixedIds()), chapters
+    use_cases = ChapterMetadataUseCases(
+        InMemoryNovelRepository([_novel(status)]), chapters, FixedIds(), InMemoryContentStorage(), FixedClock()
+    )
+    return use_cases, chapters
 
 
 def test_owner_creates_stable_chapter_ids_with_sequential_display_order() -> None:
@@ -64,7 +67,15 @@ def test_owner_creates_stable_chapter_ids_with_sequential_display_order() -> Non
     first = use_cases.create_chapter(owner, NovelId("novel-1"), "Opening")
     second = use_cases.create_chapter(owner, NovelId("novel-1"), "The Journey")
 
-    assert first == Chapter(NovelId("novel-1"), ChapterId("chapter-1"), "Opening", 1)
+    assert first == Chapter(
+        NovelId("novel-1"),
+        ChapterId("chapter-1"),
+        "Opening",
+        1,
+        created_at="2026-08-21T00:00:00+00:00",
+        updated_at="2026-08-21T00:00:00+00:00",
+        latest_version=0,
+    )
     assert second.chapter_id == ChapterId("chapter-2")
     assert second.display_order == 2
     assert not hasattr(first, "body")
@@ -197,15 +208,8 @@ def test_chapter_publication_requires_role_content_and_a_draft_transition() -> N
         )
 
     editor = UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}))
-    with pytest.raises(ConflictError, match="Save chapter content"):
+    with pytest.raises(ValidationError) as empty:
         use_cases.publish_chapter(editor, NovelId("novel-1"), ChapterId("chapter-1"))
-
-    chapters.save(Chapter(
-        NovelId("novel-1"),
-        ChapterId("chapter-2"),
-        "Published",
-        2,
-        ChapterStatus.PUBLISHED,
-    ))
-    with pytest.raises(ConflictError, match="already published"):
-        use_cases.publish_chapter(editor, NovelId("novel-1"), ChapterId("chapter-2"))
+    assert empty.value.field == "body"
+    with pytest.raises(NotFoundError):
+        use_cases.publish_chapter(editor, NovelId("novel-1"), ChapterId("missing"))

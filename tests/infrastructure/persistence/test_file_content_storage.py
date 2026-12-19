@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -45,15 +46,37 @@ def test_missing_chapter_content_returns_none_or_empty_list(tmp_path: Path) -> N
     assert storage.get_version(NovelId("novel-1"), ChapterId("chapter-1"), 0) is None
 
 
-def test_existing_version_is_not_overwritten(tmp_path: Path) -> None:
+def test_saving_an_existing_version_replaces_it_atomically(tmp_path: Path) -> None:
     storage = FileContentStorage(tmp_path)
-    original = _content(1, "Original")
-    storage.save(original)
+    storage.save(_content(1, "Original"))
+    replacement = replace(_content(1, "Replacement"), updated_at="2026-10-26T00:00:00+00:00")
 
-    with pytest.raises(FileExistsError):
-        storage.save(_content(1, "Replacement"))
+    storage.save(replacement)
 
-    assert storage.get_version(original.novel_id, original.chapter_id, 1) == original
+    assert storage.get_version(replacement.novel_id, replacement.chapter_id, 1) == replacement
+    assert storage.list_versions(replacement.novel_id, replacement.chapter_id) == [replacement.metadata()]
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_delete_chapter_and_novel_remove_their_versions(tmp_path: Path) -> None:
+    storage = FileContentStorage(tmp_path)
+    storage.save(_content(1))
+    other = replace(_content(1), chapter_id=ChapterId("chapter-2"))
+    storage.save(other)
+    elsewhere = replace(_content(1), novel_id=NovelId("novel-2"))
+    storage.save(elsewhere)
+
+    storage.delete_chapter(NovelId("novel-1"), ChapterId("chapter-1"))
+    storage.delete_chapter(NovelId("novel-1"), ChapterId("missing"))
+
+    assert storage.get_latest(NovelId("novel-1"), ChapterId("chapter-1")) is None
+    assert storage.get_latest(NovelId("novel-1"), ChapterId("chapter-2")) == other
+
+    storage.delete_novel(NovelId("novel-1"))
+    storage.delete_novel(NovelId("missing"))
+
+    assert storage.get_latest(NovelId("novel-1"), ChapterId("chapter-2")) is None
+    assert storage.get_latest(NovelId("novel-2"), ChapterId("chapter-1")) == elsewhere
 
 
 def test_identifiers_are_encoded_as_safe_path_components(tmp_path: Path) -> None:

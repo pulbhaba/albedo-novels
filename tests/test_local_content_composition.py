@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from albedo_novels_core.application import SaveDraftCommand
 from albedo_novels_core.domain.models import ChapterId, NovelId, UserContext, UserId
 from albedo_novels_infrastructure.composition import build_content_use_cases
 from albedo_novels_infrastructure.persistence.file_content_storage import FileContentStorage
@@ -19,11 +20,12 @@ def test_local_composition_uses_filesystem_storage_when_configured(
     novel_id = NovelId("novel-001")
     chapter_id = ChapterId("novel-001-chapter-1")
 
-    written = build_content_use_cases().write(owner, novel_id, chapter_id, "Persistent local content")
+    written = build_content_use_cases().save_draft(owner, novel_id, chapter_id, SaveDraftCommand("Persistent local content"))
     restarted = build_content_use_cases()
 
     assert isinstance(restarted._content, FileContentStorage)
-    assert restarted.get_latest(owner, novel_id, chapter_id) == written
+    assert restarted.get_draft(owner, novel_id, chapter_id) == written
+    assert any(tmp_path.rglob("*.json"))
 
 
 def test_local_composition_keeps_in_memory_storage_when_directory_is_unset(

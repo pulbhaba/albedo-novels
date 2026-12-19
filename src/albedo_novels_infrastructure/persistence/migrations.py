@@ -258,10 +258,44 @@ def _0005_normalize_isbns(connection: Connection) -> None:
             connection.execute(text("UPDATE novels SET isbn = :isbn WHERE id = :id"), {"id": novel_id, "isbn": isbn})
 
 
+def _0006_chapter_lifecycle(connection: Connection) -> None:
+    """Chapter timestamps, word count, and draft/published version tracking.
+
+    ``latest_version`` stays NULL for existing chapters: their bodies live in
+    content storage, which a migration cannot read. The service reconciles
+    such a chapter on first access (latest stored version; a published
+    chapter publishes it, which is what readers already saw).
+    """
+    _add_column_if_missing(connection, "chapters", "created_at", "VARCHAR(64)")
+    _add_column_if_missing(connection, "chapters", "updated_at", "VARCHAR(64)")
+    _add_column_if_missing(connection, "chapters", "last_published_at", "VARCHAR(64)")
+    _add_column_if_missing(connection, "chapters", "word_count", "INTEGER NOT NULL DEFAULT 0")
+    _add_column_if_missing(connection, "chapters", "published_version", "INTEGER")
+    _add_column_if_missing(connection, "chapters", "latest_version", "INTEGER")
+    # The novel's creation time is the earliest a chapter can have been
+    # created; the publication time (or the novel's last update) is the best
+    # available last-change time.
+    connection.exec_driver_sql(
+        "UPDATE chapters SET created_at = "
+        "(SELECT novels.created_at FROM novels WHERE novels.id = chapters.novel_id) "
+        "WHERE created_at IS NULL"
+    )
+    connection.exec_driver_sql(
+        "UPDATE chapters SET updated_at = COALESCE(published_at, "
+        "(SELECT novels.updated_at FROM novels WHERE novels.id = chapters.novel_id)) "
+        "WHERE updated_at IS NULL"
+    )
+    connection.exec_driver_sql(
+        "UPDATE chapters SET last_published_at = published_at "
+        "WHERE status = 'published' AND last_published_at IS NULL"
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration("0001", "baseline novels, library entries, and chapters", _0001_baseline),
     Migration("0002", "chapter publication status", _0002_chapter_status),
     Migration("0003", "novel metadata and chapter publication time", _0003_novel_metadata),
     Migration("0004", "genres and tags", _0004_genres_and_tags),
     Migration("0005", "normalize stored ISBNs", _0005_normalize_isbns),
+    Migration("0006", "chapter timestamps, word count, and version tracking", _0006_chapter_lifecycle),
 )
