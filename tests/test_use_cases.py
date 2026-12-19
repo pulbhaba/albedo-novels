@@ -7,6 +7,7 @@ from albedo_novels_core.application import (
     ConflictError,
     CreateNovelCommand,
     ForbiddenError,
+    ListNovelsQuery,
     NotFoundError,
     NovelUseCases,
     UpdateNovelCommand,
@@ -131,7 +132,7 @@ def _published() -> Novel:
 
 def test_create_novel_saves_a_draft_with_creator_metadata() -> None:
     use_cases, novels, _ = _use_cases()
-    author = UserContext(user_id=UserId("author-1"))
+    author = UserContext(user_id=UserId("author-1"), roles=frozenset({"ROLE_EDITOR"}))
 
     created = use_cases.create_novel(
         author,
@@ -145,38 +146,29 @@ def test_create_novel_saves_a_draft_with_creator_metadata() -> None:
     assert created.created_at == "2026-08-21T00:00:00+00:00"
 
 
-def test_publish_novel_updates_the_existing_record() -> None:
-    repository = InMemoryNovelRepository([_draft()])
-    use_cases, novels, _ = _use_cases(repository)
+def test_manuscript_listing_is_scoped_to_the_current_editor_and_includes_drafts() -> None:
+    repository = InMemoryNovelRepository([_draft(), _published()])
+    use_cases, _, _ = _use_cases(repository)
     editor = UserContext(UserId("editor-1"), frozenset({"ROLE_EDITOR"}))
 
-    published = use_cases.publish_novel(editor, NovelId("novel-draft"))
+    page = use_cases.list_manuscripts(editor, ListNovelsQuery())
 
-    assert published.status is NovelStatus.PUBLISHED
-    assert published.updated_at == "2026-08-21T00:00:00+00:00"
-    assert published.last_modified_user_id == editor.user_id
-    assert novels.get(NovelId("novel-draft")) == published
+    assert page.items == []
 
+    author_editor = UserContext(UserId("author-1"), frozenset({"ROLE_ADMIN"}))
+    page = use_cases.list_manuscripts(author_editor, ListNovelsQuery(limit=1))
+    assert page.total == 2
+    assert len(page.items) == 1
+    assert use_cases.get_manuscript(author_editor, _draft().id) == _draft()
 
-def test_publish_novel_requires_editor_or_admin_role() -> None:
-    use_cases, _, _ = _use_cases(InMemoryNovelRepository([_draft()]))
-
-    with pytest.raises(ForbiddenError, match="ROLE_EDITOR"):
-        use_cases.publish_novel(UserContext(UserId("reader-1")), NovelId("novel-draft"))
-
-
-def test_publish_novel_rejects_republishing_an_existing_publication() -> None:
-    use_cases, _, _ = _use_cases(InMemoryNovelRepository([_published()]))
-    editor = UserContext(UserId("editor-1"), frozenset({"ROLE_EDITOR"}))
-
-    with pytest.raises(ConflictError, match="already published"):
-        use_cases.publish_novel(editor, NovelId("novel-published"))
+    with pytest.raises(ForbiddenError):
+        use_cases.get_manuscript(UserContext(UserId("reader-1")), _draft().id)
 
 
 def test_update_draft_changes_owned_metadata_and_audit_fields() -> None:
     repository = InMemoryNovelRepository([_draft()])
     use_cases, novels, _ = _use_cases(repository)
-    owner = UserContext(UserId("author-1"))
+    owner = UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}))
 
     updated = use_cases.update_draft(
         owner,
@@ -198,15 +190,23 @@ def test_update_draft_requires_owner_and_draft_status() -> None:
     with pytest.raises(ForbiddenError):
         use_cases.update_draft(UserContext(UserId("reader-1")), NovelId("novel-draft"), UpdateNovelCommand(title="Nope"))
     with pytest.raises(ConflictError):
-        use_cases.update_draft(UserContext(UserId("author-1")), NovelId("novel-published"), UpdateNovelCommand(title="Nope"))
+        use_cases.update_draft(
+            UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"})),
+            NovelId("novel-published"),
+            UpdateNovelCommand(title="Nope"),
+        )
 
 
-def test_get_novel_allows_published_novels_and_owned_drafts() -> None:
+def test_get_novel_allows_only_published_novels_with_published_chapters() -> None:
     repository = InMemoryNovelRepository([_draft(), _published()])
     use_cases, _, _ = _use_cases(repository)
 
     assert use_cases.get_novel(UserContext(UserId("reader-1")), NovelId("novel-published")) == _published()
-    assert use_cases.get_novel(UserContext(UserId("author-1")), NovelId("novel-draft")) == _draft()
+    with pytest.raises(NotFoundError):
+        use_cases.get_novel(
+            UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"})),
+            NovelId("novel-draft"),
+        )
 
 
 def test_get_novel_rejects_unreadable_drafts_and_missing_novels() -> None:

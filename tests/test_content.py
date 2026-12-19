@@ -43,7 +43,7 @@ def _use_cases(
 
 def test_owner_writes_versions_and_readers_receive_published_chapter_content() -> None:
     use_cases = _use_cases(NovelStatus.PUBLISHED, ChapterStatus.PUBLISHED)
-    owner = UserContext(UserId("author-1"))
+    owner = UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}))
 
     first = use_cases.write(owner, NovelId("novel-1"), ChapterId("chapter-1"), "First draft")
     second = use_cases.write(owner, NovelId("novel-1"), ChapterId("chapter-1"), "Final draft")
@@ -62,16 +62,30 @@ def test_draft_content_is_private_and_writes_require_owner_or_editor() -> None:
         use_cases.get_latest(reader, NovelId("novel-1"), ChapterId("chapter-1"))
     with pytest.raises(ForbiddenError):
         use_cases.write(reader, NovelId("novel-1"), ChapterId("chapter-1"), "Nope")
+    with pytest.raises(ForbiddenError):
+        use_cases.write(UserContext(UserId("author-1")), NovelId("novel-1"), ChapterId("chapter-1"), "Nope")
 
     with pytest.raises(NotFoundError):
         use_cases.get_latest(UserContext(UserId("author-1")), NovelId("novel-1"), ChapterId("chapter-1"))
 
+    editor = UserContext(UserId("editor-1"), frozenset({"ROLE_EDITOR"}))
+    use_cases.write(editor, NovelId("novel-1"), ChapterId("chapter-1"), "Manuscript draft")
+    assert use_cases.get_manuscript_latest(
+        editor,
+        NovelId("novel-1"),
+        ChapterId("chapter-1"),
+    ).body == "Manuscript draft"
+
 
 def test_draft_chapter_body_is_hidden_even_when_its_novel_is_published() -> None:
     use_cases = _use_cases(NovelStatus.PUBLISHED, ChapterStatus.DRAFT)
-    owner = UserContext(UserId("author-1"))
+    owner = UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}))
     use_cases.write(owner, NovelId("novel-1"), ChapterId("chapter-1"), "Unpublished draft")
 
     with pytest.raises(NotFoundError):
         use_cases.get_latest(UserContext(UserId("reader-1")), NovelId("novel-1"), ChapterId("chapter-1"))
-    assert use_cases.get_latest(owner, NovelId("novel-1"), ChapterId("chapter-1")).body == "Unpublished draft"
+    assert use_cases.get_manuscript_latest(
+        owner,
+        NovelId("novel-1"),
+        ChapterId("chapter-1"),
+    ).body == "Unpublished draft"

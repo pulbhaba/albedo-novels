@@ -15,9 +15,9 @@ def test_local_composition_uses_filesystem_storage_when_configured(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("NOVELS_CHAPTER_CONTENT_DIR", str(tmp_path))
-    owner = UserContext(UserId("user-1"))
-    novel_id = NovelId("novel-004")
-    chapter_id = ChapterId("chapter-local-file-storage")
+    owner = UserContext(UserId("user-1"), frozenset({"ROLE_EDITOR"}))
+    novel_id = NovelId("novel-001")
+    chapter_id = ChapterId("chapter-1")
 
     written = build_content_use_cases().write(owner, novel_id, chapter_id, "Persistent local content")
     restarted = build_content_use_cases()

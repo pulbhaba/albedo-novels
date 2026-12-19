@@ -6,9 +6,11 @@ from unittest.mock import patch
 
 import pytest
 
-from albedo_novels_core.domain.models import UserContext, UserId
+from albedo_novels_core.domain.models import Chapter, ChapterId, ChapterStatus, NovelId, UserContext, UserId
 from albedo_novels_infrastructure.auth import AuthenticationError
 from albedo_novels_infrastructure.composition import build_http_strategies
+from albedo_novels_infrastructure.persistence.in_memory import InMemoryChapterRepository
+from albedo_novels_infrastructure.persistence.seeded_novel_dao import dao_test
 from albedo_novels_lambda.handler import lambda_handler
 
 
@@ -18,6 +20,14 @@ def auth_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AUTH_AUDIENCE", "albedo-novel-service")
     monkeypatch.setenv("AUTH_JWKS_URL", "https://auth.example.test/jwks")
     monkeypatch.setattr("albedo_novels_lambda.handler.build_mysql_http_strategies", build_http_strategies)
+    monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_NOVELS", dao_test())
+    monkeypatch.setattr(
+        "albedo_novels_infrastructure.composition._LOCAL_CHAPTERS",
+        InMemoryChapterRepository(
+            Chapter(NovelId(f"novel-00{index}"), ChapterId("chapter-1"), "Chapter 1", 1, ChapterStatus.PUBLISHED)
+            for index in range(1, 4)
+        ),
+    )
 
 
 def _v2_event(
@@ -196,12 +206,12 @@ def test_lambda_maps_invalid_bearer_token_to_unauthorized_response() -> None:
 def test_lambda_creates_owned_draft() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=UserContext(UserId("creator-1")),
+        return_value=UserContext(UserId("creator-1"), frozenset({"ROLE_EDITOR"})),
     ):
         response = lambda_handler(
             _v2_event(
                 "POST",
-                "/novels",
+                "/manuscripts",
                 headers={"authorization": "Bearer access-token"},
                 body={"title": "A New Novel", "isbn": "978-000000099"},
             ),

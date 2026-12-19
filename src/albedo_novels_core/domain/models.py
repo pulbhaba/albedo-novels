@@ -132,3 +132,6 @@ class Chapter:
     @property
     def is_published(self) -> bool:
         return self.status == ChapterStatus.PUBLISHED
+
+    def publish(self) -> "Chapter":
+        return replace(self, status=ChapterStatus.PUBLISHED)

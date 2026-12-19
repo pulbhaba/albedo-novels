@@ -41,11 +41,11 @@ def test_get_novel_returns_published_novel_with_a_published_chapter() -> None:
     assert novel.status.value == "published"
 
 
-def test_get_novel_returns_draft_novel_for_its_owner() -> None:
-    novel = _use_cases().get_novel(UserContext(UserId("user-1")), NovelId("novel-004"))
+def test_public_novel_read_hides_a_draft_even_from_its_editor_owner() -> None:
+    owner = UserContext(UserId("user-1"), frozenset({"ROLE_EDITOR"}))
 
-    assert novel.id == "novel-004"
-    assert novel.status.value == "draft"
+    with pytest.raises(NotFoundError):
+        _use_cases().get_novel(owner, NovelId("novel-004"))
 
 
 def test_get_novel_hides_drafts_and_published_novels_without_public_chapters() -> None:
