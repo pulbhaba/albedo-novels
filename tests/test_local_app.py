@@ -20,9 +20,11 @@ from albedo_novels_infrastructure.persistence.in_memory import (
 )
 from albedo_novels_infrastructure.persistence.seeded_novel_dao import dao_test, seeded_chapters, seeded_content
 
+from albedo_novels_core.application import StaticGenreRepository
 from albedo_novels_core.domain.metadata import DEFAULT_GENRES
 from albedo_novels_infrastructure.persistence.in_memory import InMemoryNovelRepository
 
+from moderation_http_scenarios import SCENARIOS as MODERATION_SCENARIOS
 from reader_http_scenarios import SCENARIOS as READER_NAVIGATION_SCENARIOS
 from catalog_fixtures import (
     CATALOG_CASES,
@@ -40,7 +42,7 @@ READER_NOVEL_FIELDS = {
     "synopsis", "coverUrl", "genres", "tags", "completionStatus",
     "publishedChapterCount", "latestChapterPublishedAt", "favoriteCount",
 }
-MANUSCRIPT_NOVEL_FIELDS = READER_NOVEL_FIELDS | {"chapterCount", "draftChapterCount"}
+MANUSCRIPT_NOVEL_FIELDS = READER_NOVEL_FIELDS | {"chapterCount", "draftChapterCount", "moderation"}
 NOVEL_DETAIL_FIELDS = READER_NOVEL_FIELDS | {"inLibrary", "progress"}
 
 
@@ -55,6 +57,7 @@ def auth_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_CONTENT", seeded_content())
     monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_CHAPTERS", seeded_chapters())
     monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_PROGRESS", InMemoryReadingProgressRepository())
+    monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_GENRES", StaticGenreRepository(DEFAULT_GENRES))
 
 
 def _build_event_headers() -> dict[str, str]:
@@ -957,6 +960,7 @@ def test_create_manuscript_accepts_metadata_and_uses_the_pen_name_claim() -> Non
         "favoriteCount": 0,
         "chapterCount": 0,
         "draftChapterCount": 0,
+        "moderation": None,
     }
 
 
@@ -1304,4 +1308,12 @@ def test_public_version_history_route_is_gone() -> None:
 
 @READER_NAVIGATION_SCENARIOS
 def test_reader_navigation_and_progress(scenario) -> None:  # noqa: ANN001
+    scenario(_send)
+
+
+# Administration: moderation and genre management. The same scenarios run
+# against the other adapter.
+
+@MODERATION_SCENARIOS
+def test_moderation(scenario) -> None:  # noqa: ANN001
     scenario(_send)

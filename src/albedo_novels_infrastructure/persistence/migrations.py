@@ -329,6 +329,59 @@ def _0008_published_word_count(connection: Connection) -> None:
     )
 
 
+GENRE_SLUG_LENGTH = 40
+
+
+def _0009_moderation_and_genre_admin(connection: Connection) -> None:
+    """Administrator takedowns on novels, retired genres, and 40-character genre slugs.
+
+    Every existing novel starts as ``published`` (not taken down) and every
+    genre as not retired. On MySQL the genre slug columns are widened from 32
+    to 40 characters; the foreign key from ``novel_genres`` is dropped for the
+    change and re-created afterwards. SQLite does not enforce ``VARCHAR``
+    lengths, so it needs no change.
+    """
+    _add_column_if_missing(connection, "novels", "moderation_state", "VARCHAR(16) NOT NULL DEFAULT 'published'")
+    _add_column_if_missing(connection, "novels", "moderation_reason", "VARCHAR(500)")
+    _add_column_if_missing(connection, "novels", "moderated_by", "VARCHAR(255)")
+    _add_column_if_missing(connection, "novels", "moderated_at", "VARCHAR(64)")
+    _create_index_if_missing(connection, "novels", "novels_moderation_state_idx", "moderation_state")
+    _add_column_if_missing(connection, "genres", "retired", "BOOLEAN NOT NULL DEFAULT FALSE")
+    if connection.dialect.name == "mysql":
+        _widen_genre_slugs(connection)
+
+
+def _widen_genre_slugs(connection: Connection) -> None:
+    inspector = inspect(connection)
+    lengths = {
+        (table, column["name"]): getattr(column["type"], "length", None)
+        for table in ("genres", "novel_genres")
+        for column in inspector.get_columns(table)
+    }
+    narrow = any(
+        (lengths.get(key) or 0) < GENRE_SLUG_LENGTH for key in (("genres", "slug"), ("novel_genres", "genre_slug"))
+    )
+    if narrow:
+        for foreign_key in _genre_foreign_keys(connection):
+            connection.exec_driver_sql(f"ALTER TABLE novel_genres DROP FOREIGN KEY {foreign_key}")
+        connection.exec_driver_sql(f"ALTER TABLE genres MODIFY slug VARCHAR({GENRE_SLUG_LENGTH}) NOT NULL")
+        connection.exec_driver_sql(f"ALTER TABLE novel_genres MODIFY genre_slug VARCHAR({GENRE_SLUG_LENGTH}) NOT NULL")
+    # Re-create the foreign key, also when an earlier run stopped after dropping it.
+    if not _genre_foreign_keys(connection):
+        connection.exec_driver_sql(
+            "ALTER TABLE novel_genres ADD CONSTRAINT novel_genres_genre_fk "
+            "FOREIGN KEY (genre_slug) REFERENCES genres (slug)"
+        )
+
+
+def _genre_foreign_keys(connection: Connection) -> list[str]:
+    return [
+        foreign_key["name"]
+        for foreign_key in inspect(connection).get_foreign_keys("novel_genres")
+        if foreign_key.get("referred_table") == "genres" and foreign_key.get("name")
+    ]
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration("0001", "baseline novels, library entries, and chapters", _0001_baseline),
     Migration("0002", "chapter publication status", _0002_chapter_status),
@@ -338,4 +391,5 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration("0006", "chapter timestamps, word count, and version tracking", _0006_chapter_lifecycle),
     Migration("0007", "reading progress", _0007_reading_progress),
     Migration("0008", "published chapter word count", _0008_published_word_count),
+    Migration("0009", "novel moderation and genre administration", _0009_moderation_and_genre_admin),
 )

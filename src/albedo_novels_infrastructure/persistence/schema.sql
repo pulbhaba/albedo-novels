@@ -30,9 +30,17 @@ CREATE TABLE IF NOT EXISTS novels (
     cover_url VARCHAR(500) NULL,
     completion_status VARCHAR(16) NOT NULL DEFAULT 'ongoing',
     author_name VARCHAR(255) NULL,
+    -- Administrator takedowns (migration 0009): 'published' or 'taken_down',
+    -- the reason while taken down, and the acting admin's subject and time of
+    -- the last takedown or restore.
+    moderation_state VARCHAR(16) NOT NULL DEFAULT 'published',
+    moderation_reason VARCHAR(500) NULL,
+    moderated_by VARCHAR(255) NULL,
+    moderated_at VARCHAR(64) NULL,
     CONSTRAINT novels_status_check CHECK (status IN ('draft', 'published')),
     KEY novels_status_created_idx (status, created_at),
-    KEY novels_author_created_idx (author_id, created_at)
+    KEY novels_author_created_idx (author_id, created_at),
+    KEY novels_moderation_state_idx (moderation_state)
 );
 
 CREATE TABLE IF NOT EXISTS library_entries (
@@ -68,16 +76,18 @@ CREATE TABLE IF NOT EXISTS chapters (
     CONSTRAINT chapters_novel_fk FOREIGN KEY (novel_id) REFERENCES novels (id) ON DELETE CASCADE
 );
 
--- Allowed genres, seeded from DEFAULT_GENRES by migration 0004.
+-- Genres, seeded from DEFAULT_GENRES by migration 0004 and managed by
+-- administrators. Retired genres stay on novels but cannot be newly assigned.
 CREATE TABLE IF NOT EXISTS genres (
-    slug VARCHAR(32) NOT NULL PRIMARY KEY,
+    slug VARCHAR(40) NOT NULL PRIMARY KEY,
     name VARCHAR(64) NOT NULL,
-    display_order INTEGER NOT NULL
+    display_order INTEGER NOT NULL,
+    retired BOOLEAN NOT NULL DEFAULT FALSE
 );
 
 CREATE TABLE IF NOT EXISTS novel_genres (
     novel_id VARCHAR(255) NOT NULL,
-    genre_slug VARCHAR(32) NOT NULL,
+    genre_slug VARCHAR(40) NOT NULL,
     display_order INTEGER NOT NULL,
     PRIMARY KEY (novel_id, genre_slug),
     KEY novel_genres_genre_idx (genre_slug),

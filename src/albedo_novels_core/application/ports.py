@@ -12,13 +12,14 @@ class Authenticator(Protocol):
     def authenticate(self, headers: Mapping[str, object]) -> UserContext:
         ...
 
-from albedo_novels_core.domain.catalog import CatalogPage, CatalogQuery
+from albedo_novels_core.domain.catalog import CatalogPage, CatalogQuery, ModerationQuery
 from albedo_novels_core.domain.models import (
     Chapter,
     ChapterContent,
     ChapterContentMetadata,
     ChapterId,
     Genre,
+    Moderation,
     Novel,
     NovelId,
     NovelSummary,
@@ -125,10 +126,17 @@ class UnitOfWork(Protocol):
 
 class NovelRepository(Protocol):
     def save(self, novel: Novel) -> Novel:
-        """Persist and return a novel."""
+        """Persist and return a novel.
 
-    def get(self, novel_id: NovelId) -> Novel | None:
-        """Load a novel by ID."""
+        The stored moderation is kept: ``novel.moderation`` is written only
+        for a new novel. Use :meth:`set_moderation` to change it.
+        """
+
+    def set_moderation(self, novel_id: NovelId, moderation: Moderation) -> bool:
+        """Record an administrator decision on one novel, changing nothing else; return whether it exists."""
+
+    def get(self, novel_id: NovelId, for_update: bool = False) -> Novel | None:
+        """Load a novel by ID; ``for_update`` locks its row for the current transaction."""
 
     def list_published(self) -> list[Novel]:
         """List published novels."""
@@ -205,10 +213,25 @@ class NovelQueries(Protocol):
     def search_catalog(self, query: CatalogQuery) -> CatalogPage:
         """Return one page of publicly visible novels matching ``query``."""
 
+    def search_moderation(self, query: ModerationQuery) -> CatalogPage:
+        """Return one page of ever-published novels (taken down or not) matching ``query``."""
+
+    def genre_usage(self) -> dict[str, int]:
+        """Return the number of novels (any status) per genre slug; unused genres may be absent."""
+
 
 class GenreRepository(Protocol):
-    def list_genres(self) -> list[Genre]:
-        """Return the allowed genres in display order."""
+    def list_genres(self, include_retired: bool = False) -> list[Genre]:
+        """Return genres in display order; retired genres only when asked."""
+
+    def get(self, slug: str) -> Genre | None:
+        ...
+
+    def create(self, genre: Genre) -> Genre:
+        """Add a genre at the end of the display order; a taken slug raises ``DuplicateGenreError``."""
+
+    def update(self, genre: Genre) -> Genre:
+        """Change the name and retired flag of an existing genre."""
 
 
 class IdGenerator(Protocol):

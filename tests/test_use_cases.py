@@ -32,7 +32,7 @@ class InMemoryNovelRepository:
         self.novels[novel.id] = novel
         return novel
 
-    def get(self, novel_id: NovelId) -> Novel | None:
+    def get(self, novel_id: NovelId, for_update: bool = False) -> Novel | None:
         return self.novels.get(novel_id)
 
     def list_published(self) -> list[Novel]:

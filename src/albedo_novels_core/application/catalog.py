@@ -8,13 +8,22 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 
+from albedo_novels_core.application.errors import DuplicateGenreError
 from albedo_novels_core.application.ports import (
     ChapterRepository,
     LibraryRepository,
     NovelRepository,
     ReadingProgressRepository,
 )
-from albedo_novels_core.domain.catalog import CatalogPage, CatalogQuery, matches_catalog_query, sort_catalog
+from albedo_novels_core.domain.catalog import (
+    CatalogPage,
+    CatalogQuery,
+    ModerationQuery,
+    matches_catalog_query,
+    matches_moderation_query,
+    sort_catalog,
+    sort_moderation,
+)
 from albedo_novels_core.domain.models import (
     Chapter,
     Genre,
@@ -54,6 +63,18 @@ class PortBackedNovelQueries:
         candidates = (self._summary(novel) for novel in self._novels.list_published())
         matching = sort_catalog([item for item in candidates if matches_catalog_query(item, query)], query.sort)
         return CatalogPage(items=matching[query.offset : query.offset + query.limit], total=len(matching))
+
+    def search_moderation(self, query: ModerationQuery) -> CatalogPage:
+        candidates = (self._summary(novel) for novel in self._novels.list_published())
+        matching = sort_moderation([item for item in candidates if matches_moderation_query(item, query)])
+        return CatalogPage(items=matching[query.offset : query.offset + query.limit], total=len(matching))
+
+    def genre_usage(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for novel in self._novels.list_all(self._novels.count_all(), 0):
+            for slug in novel.genres:
+                counts[slug] = counts.get(slug, 0) + 1
+        return counts
 
     def _summary(self, novel: Novel) -> NovelSummary:
         chapters = self._chapters.list_by_novel(novel.id) if self._chapters is not None else []
@@ -109,10 +130,23 @@ def reading_state(published: Sequence[Chapter], stored: ReadingProgress | None) 
 
 
 class StaticGenreRepository:
-    """A fixed, in-memory genre list."""
+    """An in-memory genre list, starting from a fixed seed."""
 
     def __init__(self, genres: Iterable[Genre]) -> None:
         self._genres = list(genres)
 
-    def list_genres(self) -> list[Genre]:
-        return list(self._genres)
+    def list_genres(self, include_retired: bool = False) -> list[Genre]:
+        return [genre for genre in self._genres if include_retired or not genre.retired]
+
+    def get(self, slug: str) -> Genre | None:
+        return next((genre for genre in self._genres if genre.slug == slug), None)
+
+    def create(self, genre: Genre) -> Genre:
+        if self.get(genre.slug) is not None:
+            raise DuplicateGenreError(genre.slug)
+        self._genres.append(genre)
+        return genre
+
+    def update(self, genre: Genre) -> Genre:
+        self._genres = [genre if item.slug == genre.slug else item for item in self._genres]
+        return genre

@@ -45,4 +45,13 @@ ROUTES: tuple[Route, ...] = (
     Route("GET", "/manuscripts/{novel_id}/chapters/{chapter_id}/versions", "list_manuscript_chapter_versions", True),
     Route("POST", "/manuscripts/{novel_id}/chapters/{chapter_id}/publish", "publish_chapter", True),
     Route("POST", "/manuscripts/{novel_id}/chapters/{chapter_id}/unpublish", "unpublish_chapter", True),
+    # Administration (ROLE_ADMIN only).
+    Route("GET", "/moderation/novels", "moderation_list_novels", True),
+    Route("GET", "/moderation/novels/{novel_id}", "moderation_get_novel", True),
+    Route("GET", "/moderation/novels/{novel_id}/chapters/{chapter_id}", "moderation_get_chapter", True),
+    Route("POST", "/moderation/novels/{novel_id}/takedown", "moderation_take_down", True),
+    Route("POST", "/moderation/novels/{novel_id}/restore", "moderation_restore", True),
+    Route("GET", "/moderation/genres", "moderation_list_genres", True),
+    Route("POST", "/moderation/genres", "moderation_create_genre", True),
+    Route("PATCH", "/moderation/genres/{slug}", "moderation_update_genre", True),
 )

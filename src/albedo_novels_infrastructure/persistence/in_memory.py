@@ -12,6 +12,7 @@ from albedo_novels_core.domain.models import (
     Chapter,
     ChapterId,
     LibraryEntry,
+    Moderation,
     Novel,
     NovelId,
     NovelStatus,
@@ -144,10 +145,18 @@ class InMemoryNovelRepository:
 
     def save(self, novel: Novel) -> Novel:
         ensure_unique_isbn(novel, self._novels.values())
+        novel = keep_stored_moderation(novel, self._novels.get(novel.id))
         self._novels[novel.id] = novel
         return novel
 
-    def get(self, novel_id: NovelId) -> Novel | None:
+    def set_moderation(self, novel_id: NovelId, moderation: Moderation) -> bool:
+        novel = self._novels.get(novel_id)
+        if novel is None:
+            return False
+        self._novels[novel_id] = replace(novel, moderation=moderation)
+        return True
+
+    def get(self, novel_id: NovelId, for_update: bool = False) -> Novel | None:
         return self._novels.get(novel_id)
 
     def list_published(self) -> list[Novel]:
@@ -171,6 +180,13 @@ class InMemoryNovelRepository:
     def _ordered(novels: Iterable[Novel]) -> list[Novel]:
         by_id = sorted(novels, key=lambda novel: novel.id)
         return sorted(by_id, key=lambda novel: novel.created_at, reverse=True)
+
+
+def keep_stored_moderation(novel: Novel, stored: Novel | None) -> Novel:
+    """Mirror the SQL repository: ``save`` never changes an existing novel's moderation."""
+    if stored is None or stored.moderation == novel.moderation:
+        return novel
+    return replace(novel, moderation=stored.moderation)
 
 
 def ensure_unique_isbn(novel: Novel, existing: Iterable[Novel]) -> None:
