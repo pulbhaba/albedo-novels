@@ -6,9 +6,22 @@ from unittest.mock import patch
 
 import pytest
 
-from albedo_novels_core.domain.models import UserContext, UserId
+from albedo_novels_core.domain.models import (
+    Chapter,
+    ChapterContent,
+    ChapterId,
+    ChapterStatus,
+    NovelId,
+    UserContext,
+    UserId,
+)
 from albedo_novels_infrastructure.composition import build_http_strategies
-from albedo_novels_infrastructure.persistence.in_memory import InMemoryChapterRepository
+from albedo_novels_infrastructure.persistence.in_memory import (
+    InMemoryChapterRepository,
+    InMemoryContentStorage,
+    InMemoryLibraryRepository,
+)
+from albedo_novels_infrastructure.persistence.seeded_novel_dao import dao_test
 
 from albedo_novels_lambda.handler import lambda_handler
 
@@ -19,6 +32,16 @@ def auth_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AUTH_AUDIENCE", "albedo-novel-service")
     monkeypatch.setenv("AUTH_JWKS_URL", "https://auth.example.test/jwks")
     monkeypatch.setattr("albedo_novels_lambda.handler.build_mysql_http_strategies", build_http_strategies)
+    monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_NOVELS", dao_test())
+    monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_LIBRARY", InMemoryLibraryRepository())
+    monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_CONTENT", InMemoryContentStorage())
+    monkeypatch.setattr(
+        "albedo_novels_infrastructure.composition._LOCAL_CHAPTERS",
+        InMemoryChapterRepository(
+            Chapter(NovelId(f"novel-00{index}"), ChapterId("chapter-1"), "Chapter 1", 1, ChapterStatus.PUBLISHED)
+            for index in range(1, 4)
+        ),
+    )
 
 
 def _event(method: str, path: str, headers: Mapping[str, str] | None = None, query: dict[str, str] | None = None, body: dict[str, object] | None = None) -> dict[str, Any]:
@@ -41,32 +64,54 @@ def test_health_route_returns_ok() -> None:
     }
 
 
-def test_publish_route_returns_not_found_for_admin_when_novel_is_missing() -> None:
-    with patch(
-        "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=UserContext(UserId("admin-1"), frozenset({"ROLE_ADMIN"})),
-    ):
-        response = lambda_handler(
-            _event("POST", "/novels/42/publish", headers={"authorization": "Bearer access-token"}),
-            None,
-        )
-
-    assert response["statusCode"] == 404
-    assert json.loads(response["body"])["error"] == "not_found"
-
-
-def test_publish_route_publishes_existing_draft_for_editor() -> None:
+def test_chapter_publish_route_publishes_existing_content_for_editor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chapter = Chapter(
+        NovelId("novel-004"),
+        ChapterId("chapter-new"),
+        "Opening",
+        1,
+        ChapterStatus.DRAFT,
+    )
+    content = InMemoryContentStorage()
+    content.save(ChapterContent(
+        NovelId("novel-004"),
+        ChapterId("chapter-new"),
+        1,
+        "Opening text",
+        "2026-08-20T00:00:00+00:00",
+        UserId("user-1"),
+    ))
+    monkeypatch.setattr(
+        "albedo_novels_infrastructure.composition._LOCAL_CHAPTERS",
+        InMemoryChapterRepository([chapter]),
+    )
+    monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_CONTENT", content)
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
         return_value=UserContext(UserId("editor-1"), frozenset({"ROLE_EDITOR"})),
     ):
         response = lambda_handler(
-            _event("POST", "/novels/novel-004/publish", headers={"authorization": "Bearer access-token"}),
+            _event(
+                "POST",
+                "/manuscripts/novel-004/chapters/chapter-new/publish",
+                headers={"authorization": "Bearer access-token"},
+            ),
+            None,
+        )
+    with patch(
+        "albedo_novels_infrastructure.auth.JwtVerifier.verify",
+        return_value=UserContext(UserId("reader-1")),
+    ):
+        public_book = lambda_handler(
+            _event("GET", "/novels/novel-004", headers={"authorization": "Bearer access-token"}),
             None,
         )
 
     assert response["statusCode"] == 200
     assert json.loads(response["body"])["status"] == "published"
+    assert public_book["statusCode"] == 200
 
 
 def test_publish_route_rejects_reader() -> None:
@@ -75,7 +120,11 @@ def test_publish_route_rejects_reader() -> None:
         return_value=UserContext(UserId("reader-1")),
     ):
         response = lambda_handler(
-            _event("POST", "/novels/novel-004/publish", headers={"authorization": "Bearer access-token"}),
+            _event(
+                "POST",
+                "/manuscripts/novel-004/chapters/chapter-new/publish",
+                headers={"authorization": "Bearer access-token"},
+            ),
             None,
         )
 
@@ -83,13 +132,17 @@ def test_publish_route_rejects_reader() -> None:
     assert json.loads(response["body"])["error"] == "forbidden"
 
 
-def test_publish_route_rejects_republishing_an_existing_publication() -> None:
+def test_chapter_publish_route_rejects_an_existing_publication() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
         return_value=UserContext(UserId("editor-1"), frozenset({"ROLE_EDITOR"})),
     ):
         response = lambda_handler(
-            _event("POST", "/novels/novel-001/publish", headers={"authorization": "Bearer access-token"}),
+            _event(
+                "POST",
+                "/manuscripts/novel-001/chapters/chapter-1/publish",
+                headers={"authorization": "Bearer access-token"},
+            ),
             None,
         )
 
@@ -136,12 +189,12 @@ def test_get_novels_returns_401_when_bearer_missing() -> None:
 def test_create_novel_returns_owned_draft() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=UserContext(UserId("creator-1")),
+        return_value=UserContext(UserId("creator-1"), frozenset({"ROLE_EDITOR"})),
     ):
         response = lambda_handler(
             _event(
                 "POST",
-                "/novels",
+                "/manuscripts",
                 headers={"authorization": "Bearer access-token"},
                 body={"title": "A New Novel", "isbn": "978-000000099"},
             ),
@@ -158,10 +211,10 @@ def test_create_novel_returns_owned_draft() -> None:
 def test_create_novel_rejects_invalid_body() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=UserContext(UserId("creator-1")),
+        return_value=UserContext(UserId("creator-1"), frozenset({"ROLE_EDITOR"})),
     ):
         response = lambda_handler(
-            _event("POST", "/novels", headers={"authorization": "Bearer access-token"}, body={"title": ""}),
+            _event("POST", "/manuscripts", headers={"authorization": "Bearer access-token"}, body={"title": ""}),
             None,
         )
 
@@ -172,12 +225,12 @@ def test_create_novel_rejects_invalid_body() -> None:
 def test_update_draft_returns_updated_owned_draft() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=UserContext(UserId("user-1")),
+        return_value=UserContext(UserId("user-1"), frozenset({"ROLE_EDITOR"})),
     ):
         response = lambda_handler(
             _event(
                 "PATCH",
-                "/novels/novel-004",
+                "/manuscripts/novel-004",
                 headers={"authorization": "Bearer access-token"},
                 body={"title": "Iron Orchids", "isbn": "978-000000444"},
             ),
@@ -194,12 +247,12 @@ def test_update_draft_returns_updated_owned_draft() -> None:
 def test_update_draft_rejects_published_novel() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=UserContext(UserId("user-1")),
+        return_value=UserContext(UserId("user-1"), frozenset({"ROLE_EDITOR"})),
     ):
         response = lambda_handler(
             _event(
                 "PATCH",
-                "/novels/novel-001",
+                "/manuscripts/novel-001",
                 headers={"authorization": "Bearer access-token"},
                 body={"title": "Nope"},
             ),
@@ -211,7 +264,7 @@ def test_update_draft_rejects_published_novel() -> None:
 
 
 def test_publish_route_returns_401_when_bearer_missing() -> None:
-    response = lambda_handler(_event("POST", "/novels/42/publish"), None)
+    response = lambda_handler(_event("POST", "/manuscripts/novel-004/chapters/chapter-1/publish"), None)
 
     assert response["statusCode"] == 401
     assert json.loads(response["body"]) == {
@@ -372,13 +425,13 @@ def test_remove_favorite_requires_authentication() -> None:
 
 
 def test_chapter_content_routes_write_read_and_list_versions() -> None:
-    user = UserContext(UserId("user-1"))
+    user = UserContext(UserId("editor-1"), frozenset({"ROLE_EDITOR"}))
     headers = {"authorization": "Bearer access-token"}
     with patch("albedo_novels_infrastructure.auth.JwtVerifier.verify", return_value=user):
-        first = lambda_handler(_event("PUT", "/novels/novel-004/chapters/chapter-2", headers=headers, body={"body": "Draft"}), None)
-        second = lambda_handler(_event("PUT", "/novels/novel-004/chapters/chapter-2", headers=headers, body={"body": "Revised"}), None)
-        latest = lambda_handler(_event("GET", "/novels/novel-004/chapters/chapter-2", headers=headers), None)
-        versions = lambda_handler(_event("GET", "/novels/novel-004/chapters/chapter-2/versions", headers=headers), None)
+        first = lambda_handler(_event("PUT", "/manuscripts/novel-001/chapters/chapter-1", headers=headers, body={"body": "Draft"}), None)
+        second = lambda_handler(_event("PUT", "/manuscripts/novel-001/chapters/chapter-1", headers=headers, body={"body": "Revised"}), None)
+        latest = lambda_handler(_event("GET", "/novels/novel-001/chapters/chapter-1", headers=headers), None)
+        versions = lambda_handler(_event("GET", "/manuscripts/novel-001/chapters/chapter-1/versions", headers=headers), None)
 
     assert first["statusCode"] == 201
     assert json.loads(second["body"])["version"] == 2
@@ -391,20 +444,20 @@ def test_chapter_metadata_routes_return_canonical_ids_in_display_order(monkeypat
         "albedo_novels_infrastructure.composition._LOCAL_CHAPTERS",
         InMemoryChapterRepository(),
     )
-    owner = UserContext(UserId("user-1"))
+    owner = UserContext(UserId("user-1"), frozenset({"ROLE_EDITOR"}))
     headers = {"authorization": "Bearer access-token"}
     with patch("albedo_novels_infrastructure.auth.JwtVerifier.verify", return_value=owner):
         first = lambda_handler(
-            _event("POST", "/novels/novel-004/chapters", headers=headers, body={"title": "Opening"}), None
+            _event("POST", "/manuscripts/novel-004/chapters", headers=headers, body={"title": "Opening"}), None
         )
         second = lambda_handler(
-            _event("POST", "/novels/novel-004/chapters", headers=headers, body={"title": "The Journey"}), None
+            _event("POST", "/manuscripts/novel-004/chapters", headers=headers, body={"title": "The Journey"}), None
         )
-        listed = lambda_handler(_event("GET", "/novels/novel-004/chapters", headers=headers), None)
+        listed = lambda_handler(_event("GET", "/manuscripts/novel-004/chapters", headers=headers), None)
         chapter_id = json.loads(first["body"])["chapterId"]
         content = lambda_handler(
             _event(
-                "PUT", f"/novels/novel-004/chapters/{chapter_id}", headers=headers, body={"body": "Opening text"}
+                "PUT", f"/manuscripts/novel-004/chapters/{chapter_id}", headers=headers, body={"body": "Opening text"}
             ),
             None,
         )
@@ -435,18 +488,18 @@ def test_chapter_metadata_routes_validate_input_and_apply_permissions(monkeypatc
     headers = {"authorization": "Bearer access-token"}
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=UserContext(UserId("user-1")),
+        return_value=UserContext(UserId("user-1"), frozenset({"ROLE_EDITOR"})),
     ):
         invalid = lambda_handler(
-            _event("POST", "/novels/novel-004/chapters", headers=headers, body={"title": " "}), None
+            _event("POST", "/manuscripts/novel-004/chapters", headers=headers, body={"title": " "}), None
         )
-        missing = lambda_handler(_event("GET", "/novels/missing/chapters", headers=headers), None)
+        missing = lambda_handler(_event("GET", "/manuscripts/missing/chapters", headers=headers), None)
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
         return_value=UserContext(UserId("reader-1")),
     ):
         forbidden = lambda_handler(
-            _event("POST", "/novels/novel-004/chapters", headers=headers, body={"title": "No access"}), None
+            _event("POST", "/manuscripts/novel-004/chapters", headers=headers, body={"title": "No access"}), None
         )
 
     assert invalid["statusCode"] == 400
@@ -455,3 +508,34 @@ def test_chapter_metadata_routes_validate_input_and_apply_permissions(monkeypatc
     assert json.loads(missing["body"])["error"] == "not_found"
     assert forbidden["statusCode"] == 403
     assert json.loads(forbidden["body"])["error"] == "forbidden"
+
+
+def test_manuscript_listing_is_role_gated_and_scoped_to_the_signed_in_editor() -> None:
+    with patch(
+        "albedo_novels_infrastructure.auth.JwtVerifier.verify",
+        return_value=UserContext(UserId("user-1"), frozenset({"ROLE_EDITOR"})),
+    ):
+        listed = lambda_handler(
+            _event("GET", "/manuscripts", headers={"authorization": "Bearer access-token"}),
+            None,
+        )
+        public_draft = lambda_handler(
+            _event("GET", "/novels/novel-004", headers={"authorization": "Bearer access-token"}),
+            None,
+        )
+    with patch(
+        "albedo_novels_infrastructure.auth.JwtVerifier.verify",
+        return_value=UserContext(UserId("reader-1")),
+    ):
+        forbidden = lambda_handler(
+            _event("GET", "/manuscripts", headers={"authorization": "Bearer access-token"}),
+            None,
+        )
+
+    assert listed["statusCode"] == 200
+    assert [item["id"] for item in json.loads(listed["body"])["items"]] == [
+        "novel-004",
+        "novel-001",
+    ]
+    assert public_draft["statusCode"] == 404
+    assert forbidden["statusCode"] == 403

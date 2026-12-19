@@ -43,12 +43,12 @@ def test_application_keeps_unregistered_routes_planned() -> None:
 
 
 def test_route_matching_extracts_named_parameter_from_suffixed_path() -> None:
-    matched = _match_route("POST", "/novels/novel-123/publish")
+    matched = _match_route("POST", "/manuscripts/novel-123/chapters/chapter-9/publish")
 
     assert matched is not None
     route, path_params = matched
-    assert route.handler == "publish_novel"
-    assert path_params == {"novel_id": "novel-123"}
+    assert route.handler == "publish_chapter"
+    assert path_params == {"novel_id": "novel-123", "chapter_id": "chapter-9"}
 
 
 def test_route_lookup_remains_compatible_with_route_only_callers() -> None:
@@ -58,10 +58,17 @@ def test_route_lookup_remains_compatible_with_route_only_callers() -> None:
     assert route.handler == "health"
 
 
-def test_draft_update_route_is_declared_in_shared_route_table() -> None:
-    matched = _match_route("PATCH", "/novels/novel-123")
+def test_manuscript_update_route_is_declared_in_shared_route_table() -> None:
+    matched = _match_route("PATCH", "/manuscripts/novel-123")
 
     assert matched is not None
     route, path_params = matched
-    assert route.handler == "update_draft"
+    assert route.handler == "update_manuscript"
     assert path_params == {"novel_id": "novel-123"}
+
+
+def test_whole_novel_publish_and_public_mutations_are_removed() -> None:
+    assert _find_route("POST", "/novels/novel-123/publish") is None
+    assert _find_route("POST", "/novels") is None
+    assert _find_route("PATCH", "/novels/novel-123") is None
+    assert _find_route("PUT", "/novels/novel-123/chapters/chapter-1") is None

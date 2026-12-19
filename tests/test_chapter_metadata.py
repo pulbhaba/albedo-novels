@@ -4,11 +4,26 @@ import pytest
 
 from albedo_novels_core.application import (
     ChapterMetadataUseCases,
+    ConflictError,
     ForbiddenError,
     NotFoundError,
 )
-from albedo_novels_core.domain.models import Chapter, ChapterId, ChapterStatus, Novel, NovelId, NovelStatus, UserContext, UserId
-from albedo_novels_infrastructure.persistence.in_memory import InMemoryChapterRepository, InMemoryNovelRepository
+from albedo_novels_core.domain.models import (
+    Chapter,
+    ChapterContent,
+    ChapterId,
+    ChapterStatus,
+    Novel,
+    NovelId,
+    NovelStatus,
+    UserContext,
+    UserId,
+)
+from albedo_novels_infrastructure.persistence.in_memory import (
+    InMemoryChapterRepository,
+    InMemoryContentStorage,
+    InMemoryNovelRepository,
+)
 
 
 class FixedIds:
@@ -19,6 +34,11 @@ class FixedIds:
         chapter_id = f"chapter-{self._next}"
         self._next += 1
         return chapter_id
+
+
+class FixedClock:
+    def utcnow_iso(self) -> str:
+        return "2026-08-21T00:00:00+00:00"
 
 
 def _novel(status: NovelStatus = NovelStatus.DRAFT) -> Novel:
@@ -39,7 +59,7 @@ def _use_cases(status: NovelStatus = NovelStatus.DRAFT) -> tuple[ChapterMetadata
 
 def test_owner_creates_stable_chapter_ids_with_sequential_display_order() -> None:
     use_cases, _ = _use_cases()
-    owner = UserContext(UserId("author-1"))
+    owner = UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}))
 
     first = use_cases.create_chapter(owner, NovelId("novel-1"), "Opening")
     second = use_cases.create_chapter(owner, NovelId("novel-1"), "The Journey")
@@ -48,7 +68,7 @@ def test_owner_creates_stable_chapter_ids_with_sequential_display_order() -> Non
     assert second.chapter_id == ChapterId("chapter-2")
     assert second.display_order == 2
     assert not hasattr(first, "body")
-    assert use_cases.list_chapters(owner, NovelId("novel-1")) == [first, second]
+    assert use_cases.list_manuscript_chapters(owner, NovelId("novel-1")) == [first, second]
 
 
 def test_chapter_listing_orders_metadata_by_display_order_then_id() -> None:
@@ -82,6 +102,9 @@ def test_metadata_creation_allows_owner_and_editor_but_forbids_other_users() -> 
     with pytest.raises(ForbiddenError):
         use_cases.create_chapter(UserContext(UserId("reader-1")), NovelId("novel-1"), "Forbidden")
 
+    with pytest.raises(ForbiddenError):
+        use_cases.create_chapter(UserContext(UserId("author-1")), NovelId("novel-1"), "Reader owner")
+
     editor = UserContext(UserId("editor-1"), frozenset({"ROLE_EDITOR"}))
     assert use_cases.create_chapter(editor, NovelId("novel-1"), "Editorial note").display_order == 1
 
@@ -95,3 +118,72 @@ def test_listing_enforces_novel_read_access_and_missing_novels_return_not_found(
         use_cases.list_chapters(UserContext(UserId("author-1")), NovelId("missing"))
     with pytest.raises(NotFoundError):
         use_cases.create_chapter(UserContext(UserId("admin-1"), frozenset({"ROLE_ADMIN"})), NovelId("missing"), "Title")
+
+
+def test_editor_publishes_a_chapter_with_content_and_publishes_its_novel() -> None:
+    novels = InMemoryNovelRepository([_novel()])
+    chapters = InMemoryChapterRepository([
+        Chapter(NovelId("novel-1"), ChapterId("chapter-1"), "Opening", 1)
+    ])
+    content = InMemoryContentStorage()
+    content.save(ChapterContent(
+        NovelId("novel-1"),
+        ChapterId("chapter-1"),
+        1,
+        "Opening text",
+        "2026-08-20T00:00:00+00:00",
+        UserId("author-1"),
+    ))
+    use_cases = ChapterMetadataUseCases(
+        novels,
+        chapters,
+        FixedIds(),
+        content=content,
+        clock=FixedClock(),
+    )
+    editor = UserContext(UserId("editor-1"), frozenset({"ROLE_EDITOR"}))
+
+    published = use_cases.publish_chapter(editor, NovelId("novel-1"), ChapterId("chapter-1"))
+
+    assert published.status is ChapterStatus.PUBLISHED
+    assert chapters.list_by_novel(NovelId("novel-1"))[0].is_published
+    novel = novels.get(NovelId("novel-1"))
+    assert novel is not None
+    assert novel.status is NovelStatus.PUBLISHED
+    assert novel.updated_at == "2026-08-21T00:00:00+00:00"
+    assert novel.last_modified_user_id == editor.user_id
+
+
+def test_chapter_publication_requires_role_content_and_a_draft_transition() -> None:
+    novels = InMemoryNovelRepository([_novel()])
+    chapters = InMemoryChapterRepository([
+        Chapter(NovelId("novel-1"), ChapterId("chapter-1"), "Opening", 1)
+    ])
+    use_cases = ChapterMetadataUseCases(
+        novels,
+        chapters,
+        FixedIds(),
+        content=InMemoryContentStorage(),
+        clock=FixedClock(),
+    )
+
+    with pytest.raises(ForbiddenError):
+        use_cases.publish_chapter(
+            UserContext(UserId("reader-1")),
+            NovelId("novel-1"),
+            ChapterId("chapter-1"),
+        )
+
+    editor = UserContext(UserId("editor-1"), frozenset({"ROLE_ADMIN"}))
+    with pytest.raises(ConflictError, match="Save chapter content"):
+        use_cases.publish_chapter(editor, NovelId("novel-1"), ChapterId("chapter-1"))
+
+    chapters.save(Chapter(
+        NovelId("novel-1"),
+        ChapterId("chapter-2"),
+        "Published",
+        2,
+        ChapterStatus.PUBLISHED,
+    ))
+    with pytest.raises(ConflictError, match="already published"):
+        use_cases.publish_chapter(editor, NovelId("novel-1"), ChapterId("chapter-2"))

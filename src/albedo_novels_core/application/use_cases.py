@@ -93,6 +93,7 @@ class NovelUseCases:
         self._chapters = chapters
 
     def create_novel(self, user: UserContext, command: CreateNovelCommand) -> Novel:
+        self._require_manuscript_access(user)
         now = self._clock.utcnow_iso()
         novel = Novel(
             id=NovelId(self._ids.new_id()),
@@ -106,20 +107,8 @@ class NovelUseCases:
         )
         return self._novels.save(novel)
 
-    def publish_novel(self, user: UserContext, novel_id: NovelId) -> Novel:
-        if not user.can_publish:
-            raise ForbiddenError("Publishing requires ROLE_EDITOR or ROLE_ADMIN.")
-
-        novel = self._load_novel(novel_id)
-        if novel.status != NovelStatus.DRAFT:
-            raise ConflictError("Novel is already published.")
-        published = novel.publish(
-            updated_at=self._clock.utcnow_iso(),
-            last_modified_user_id=user.user_id,
-        )
-        return self._novels.save(published)
-
     def update_draft(self, user: UserContext, novel_id: NovelId, command: UpdateNovelCommand) -> Novel:
+        self._require_manuscript_access(user)
         novel = self._load_novel(novel_id)
         if novel.author_id != user.user_id:
             raise ForbiddenError("Only the novel owner can update a draft.")
@@ -179,9 +168,24 @@ class NovelUseCases:
 
     def get_novel(self, user: UserContext, novel_id: NovelId) -> Novel:
         novel = self._load_novel(novel_id)
-        if not self._can_manage(novel, user) and not self._is_publicly_visible(novel):
+        if not self._is_publicly_visible(novel):
             raise NotFoundError("Novel was not found.")
         return novel
+
+    def list_manuscripts(self, user: UserContext, query: ListNovelsQuery) -> NovelListPage:
+        self._require_manuscript_access(user)
+        limit, offset = _normalize_pagination(query.limit, query.offset)
+        manuscripts = self._novels.list_by_author(user.user_id)
+        return NovelListPage(
+            items=manuscripts[offset : offset + limit],
+            total=len(manuscripts),
+            limit=limit,
+            offset=offset,
+        )
+
+    def get_manuscript(self, user: UserContext, novel_id: NovelId) -> Novel:
+        self._require_manuscript_access(user)
+        return self._load_novel(novel_id)
 
     def _is_publicly_visible(self, novel: Novel) -> bool:
         return (
@@ -195,8 +199,9 @@ class NovelUseCases:
         return any(chapter.is_published for chapter in self._chapters.list_by_novel(novel_id))
 
     @staticmethod
-    def _can_manage(novel: Novel, user: UserContext) -> bool:
-        return novel.author_id == user.user_id or user.can_publish
+    def _require_manuscript_access(user: UserContext) -> None:
+        if not user.can_publish:
+            raise ForbiddenError("Manuscript access requires ROLE_EDITOR or ROLE_ADMIN.")
 
     def _load_novel(self, novel_id: NovelId) -> Novel:
         novel = self._novels.get(novel_id)
@@ -221,27 +226,59 @@ class ChapterContentUseCases:
         self._chapters = chapters
 
     def get_latest(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> ChapterContent:
-        self._authorize_read(user, novel_id, chapter_id)
+        self._authorize_public_read(novel_id, chapter_id)
         content = self._content.get_latest(novel_id, chapter_id)
         if content is None:
             raise NotFoundError("Chapter content was not found.")
         return content
 
     def get_version(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId, version: int) -> ChapterContent:
-        self._authorize_read(user, novel_id, chapter_id)
+        self._authorize_public_read(novel_id, chapter_id)
         content = self._content.get_version(novel_id, chapter_id, version)
         if content is None:
             raise NotFoundError("Chapter content was not found.")
         return content
 
     def list_versions(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> list[ChapterContentMetadata]:
-        self._authorize_read(user, novel_id, chapter_id)
+        self._authorize_public_read(novel_id, chapter_id)
+        return self._content.list_versions(novel_id, chapter_id)
+
+    def get_manuscript_latest(
+        self,
+        user: UserContext,
+        novel_id: NovelId,
+        chapter_id: ChapterId,
+    ) -> ChapterContent:
+        self._authorize_manuscript(user, novel_id, chapter_id)
+        content = self._content.get_latest(novel_id, chapter_id)
+        if content is None:
+            raise NotFoundError("Chapter content was not found.")
+        return content
+
+    def get_manuscript_version(
+        self,
+        user: UserContext,
+        novel_id: NovelId,
+        chapter_id: ChapterId,
+        version: int,
+    ) -> ChapterContent:
+        self._authorize_manuscript(user, novel_id, chapter_id)
+        content = self._content.get_version(novel_id, chapter_id, version)
+        if content is None:
+            raise NotFoundError("Chapter content was not found.")
+        return content
+
+    def list_manuscript_versions(
+        self,
+        user: UserContext,
+        novel_id: NovelId,
+        chapter_id: ChapterId,
+    ) -> list[ChapterContentMetadata]:
+        self._authorize_manuscript(user, novel_id, chapter_id)
         return self._content.list_versions(novel_id, chapter_id)
 
     def write(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId, body: str) -> ChapterContent:
-        novel = self._load_novel(novel_id)
-        if novel.author_id != user.user_id and not user.can_publish:
-            raise ForbiddenError("Only the novel owner or an editor can write chapter content.")
+        self._authorize_manuscript(user, novel_id, chapter_id)
         current = self._content.get_latest(novel_id, chapter_id)
         version = current.version + 1 if current is not None else 1
         return self._content.save(ChapterContent(
@@ -253,15 +290,23 @@ class ChapterContentUseCases:
             created_by=user.user_id,
         ))
 
-    def _authorize_read(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> None:
+    def _authorize_public_read(self, novel_id: NovelId, chapter_id: ChapterId) -> None:
         novel = self._load_novel(novel_id)
-        if novel.author_id == user.user_id or user.can_publish:
-            return
         if novel.status != NovelStatus.PUBLISHED or self._chapters is None:
             raise NotFoundError("Chapter was not found.")
         chapters = self._chapters.list_by_novel(novel_id)
         chapter = next((item for item in chapters if item.chapter_id == chapter_id), None)
         if chapter is None or not chapter.is_published:
+            raise NotFoundError("Chapter was not found.")
+
+    def _authorize_manuscript(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> None:
+        if not user.can_publish:
+            raise ForbiddenError("Manuscript access requires ROLE_EDITOR or ROLE_ADMIN.")
+        self._load_novel(novel_id)
+        if self._chapters is None:
+            raise NotFoundError("Chapter was not found.")
+        chapters = self._chapters.list_by_novel(novel_id)
+        if not any(chapter.chapter_id == chapter_id for chapter in chapters):
             raise NotFoundError("Chapter was not found.")
 
     def _load_novel(self, novel_id: NovelId) -> Novel:
@@ -274,24 +319,35 @@ class ChapterContentUseCases:
 class ChapterMetadataUseCases:
     """Authorize and coordinate chapter navigation metadata."""
 
-    def __init__(self, novels: NovelRepository, chapters: ChapterRepository, ids: IdGenerator) -> None:
+    def __init__(
+        self,
+        novels: NovelRepository,
+        chapters: ChapterRepository,
+        ids: IdGenerator,
+        content: ContentStoragePort | None = None,
+        clock: Clock | None = None,
+    ) -> None:
         self._novels = novels
         self._chapters = chapters
         self._ids = ids
+        self._content = content
+        self._clock = clock
 
     def list_chapters(self, user: UserContext, novel_id: NovelId) -> list[Chapter]:
         novel = self._load_novel(novel_id)
         chapters = self._chapters.list_by_novel(novel_id)
-        if novel.author_id == user.user_id or user.can_publish:
-            return chapters
         if novel.status != NovelStatus.PUBLISHED or not any(chapter.is_published for chapter in chapters):
             raise NotFoundError("Novel was not found.")
         return [chapter for chapter in chapters if chapter.is_published]
 
+    def list_manuscript_chapters(self, user: UserContext, novel_id: NovelId) -> list[Chapter]:
+        self._require_manuscript_access(user)
+        self._load_novel(novel_id)
+        return self._chapters.list_by_novel(novel_id)
+
     def create_chapter(self, user: UserContext, novel_id: NovelId, title: str) -> Chapter:
-        novel = self._load_novel(novel_id)
-        if novel.author_id != user.user_id and not user.can_publish:
-            raise ForbiddenError("Only the novel owner or an editor can manage chapter metadata.")
+        self._require_manuscript_access(user)
+        self._load_novel(novel_id)
 
         existing = self._chapters.list_by_novel(novel_id)
         chapter = Chapter(
@@ -301,6 +357,34 @@ class ChapterMetadataUseCases:
             display_order=max((item.display_order for item in existing), default=0) + 1,
         )
         return self._chapters.save(chapter)
+
+    def publish_chapter(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> Chapter:
+        self._require_manuscript_access(user)
+        novel = self._load_novel(novel_id)
+        chapters = self._chapters.list_by_novel(novel_id)
+        chapter = next((item for item in chapters if item.chapter_id == chapter_id), None)
+        if chapter is None:
+            raise NotFoundError("Chapter was not found.")
+        if chapter.is_published:
+            raise ConflictError("Chapter is already published.")
+        if self._content is None or self._clock is None:
+            raise RuntimeError("Chapter publication dependencies are not configured.")
+        if self._content.get_latest(novel_id, chapter_id) is None:
+            raise ConflictError("Save chapter content before publishing it.")
+
+        if novel.status != NovelStatus.PUBLISHED:
+            self._novels.save(
+                novel.publish(
+                    updated_at=self._clock.utcnow_iso(),
+                    last_modified_user_id=user.user_id,
+                )
+            )
+        return self._chapters.save(chapter.publish())
+
+    @staticmethod
+    def _require_manuscript_access(user: UserContext) -> None:
+        if not user.can_publish:
+            raise ForbiddenError("Manuscript access requires ROLE_EDITOR or ROLE_ADMIN.")
 
     def _load_novel(self, novel_id: NovelId) -> Novel:
         novel = self._novels.get(novel_id)

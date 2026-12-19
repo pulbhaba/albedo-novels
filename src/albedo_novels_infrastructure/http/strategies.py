@@ -54,6 +54,29 @@ class ListNovelsStrategy:
         )
 
 
+class ListManuscriptsStrategy:
+    def __init__(self, use_cases: NovelUseCases) -> None:
+        self._use_cases = use_cases
+
+    def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
+        assert user is not None
+        limit = _coerce_int(request.query.get("limit"), DEFAULT_LIMIT, maximum=MAX_LIMIT)
+        offset = _coerce_int(request.query.get("offset"), 0, minimum=0)
+        try:
+            page = self._use_cases.list_manuscripts(user, ListNovelsQuery(limit=limit, offset=offset))
+        except ForbiddenError as error:
+            return _error_response(403, "forbidden", error)
+        return HttpResponse(
+            200,
+            {
+                "items": [novel_to_dict(novel) for novel in page.items],
+                "total": page.total,
+                "limit": page.limit,
+                "offset": page.offset,
+            },
+        )
+
+
 class CreateNovelStrategy:
     def __init__(self, use_cases: NovelUseCases) -> None:
         self._use_cases = use_cases
@@ -64,10 +87,13 @@ class CreateNovelStrategy:
             return _validation_error(error)
         assert command is not None
         assert user is not None
-        novel = self._use_cases.create_novel(
-            user,
-            CreateNovelCommand(title=command.title, author_id=user.user_id, isbn=command.isbn),
-        )
+        try:
+            novel = self._use_cases.create_novel(
+                user,
+                CreateNovelCommand(title=command.title, author_id=user.user_id, isbn=command.isbn),
+            )
+        except ForbiddenError as error:
+            return _error_response(403, "forbidden", error)
         return HttpResponse(201, novel_to_dict(novel))
 
 
@@ -79,6 +105,21 @@ class GetNovelStrategy:
         assert user is not None
         try:
             novel = self._use_cases.get_novel(user, NovelId(_novel_id(request, path_params)))
+        except NotFoundError as error:
+            return _error_response(404, "not_found", error)
+        except ForbiddenError as error:
+            return _error_response(403, "forbidden", error)
+        return HttpResponse(200, novel_to_dict(novel))
+
+
+class GetManuscriptStrategy:
+    def __init__(self, use_cases: NovelUseCases) -> None:
+        self._use_cases = use_cases
+
+    def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
+        assert user is not None
+        try:
+            novel = self._use_cases.get_manuscript(user, NovelId(_novel_id(request, path_params)))
         except NotFoundError as error:
             return _error_response(404, "not_found", error)
         except ForbiddenError as error:
@@ -98,23 +139,6 @@ class UpdateDraftStrategy:
         assert user is not None
         try:
             novel = self._use_cases.update_draft(user, NovelId(_novel_id(request, path_params)), command)
-        except NotFoundError as error:
-            return _error_response(404, "not_found", error)
-        except ForbiddenError as error:
-            return _error_response(403, "forbidden", error)
-        except ConflictError as error:
-            return _error_response(409, "conflict", error)
-        return HttpResponse(200, novel_to_dict(novel))
-
-
-class PublishNovelStrategy:
-    def __init__(self, use_cases: NovelUseCases) -> None:
-        self._use_cases = use_cases
-
-    def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
-        assert user is not None
-        try:
-            novel = self._use_cases.publish_novel(user, NovelId(_novel_id(request, path_params)))
         except NotFoundError as error:
             return _error_response(404, "not_found", error)
         except ForbiddenError as error:
@@ -177,6 +201,22 @@ class GetChapterStrategy:
         return HttpResponse(200, chapter_content_to_dict(content))
 
 
+class GetManuscriptChapterStrategy:
+    def __init__(self, use_cases: ChapterContentUseCases) -> None:
+        self._use_cases = use_cases
+
+    def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
+        assert user is not None
+        try:
+            ids = ChapterIds.from_params(path_params)
+            content = self._use_cases.get_manuscript_latest(user, ids.novel, ids.chapter)
+        except NotFoundError as error:
+            return _error_response(404, "not_found", error)
+        except ForbiddenError as error:
+            return _error_response(403, "forbidden", error)
+        return HttpResponse(200, chapter_content_to_dict(content))
+
+
 class ListChaptersStrategy:
     def __init__(self, use_cases: ChapterMetadataUseCases) -> None:
         self._use_cases = use_cases
@@ -186,6 +226,21 @@ class ListChaptersStrategy:
         novel_id = NovelId(path_params["novel_id"])
         try:
             chapters = self._use_cases.list_chapters(user, novel_id)
+        except NotFoundError as error:
+            return _error_response(404, "not_found", error)
+        except ForbiddenError as error:
+            return _error_response(403, "forbidden", error)
+        return HttpResponse(200, {"items": [chapter_to_dict(item) for item in chapters]})
+
+
+class ListManuscriptChaptersStrategy:
+    def __init__(self, use_cases: ChapterMetadataUseCases) -> None:
+        self._use_cases = use_cases
+
+    def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
+        assert user is not None
+        try:
+            chapters = self._use_cases.list_manuscript_chapters(user, NovelId(path_params["novel_id"]))
         except NotFoundError as error:
             return _error_response(404, "not_found", error)
         except ForbiddenError as error:
@@ -228,6 +283,22 @@ class ListChapterVersionsStrategy:
         return HttpResponse(200, {"items": [chapter_metadata_to_dict(item) for item in versions]})
 
 
+class ListManuscriptChapterVersionsStrategy:
+    def __init__(self, use_cases: ChapterContentUseCases) -> None:
+        self._use_cases = use_cases
+
+    def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
+        assert user is not None
+        ids = ChapterIds.from_params(path_params)
+        try:
+            versions = self._use_cases.list_manuscript_versions(user, ids.novel, ids.chapter)
+        except NotFoundError as error:
+            return _error_response(404, "not_found", error)
+        except ForbiddenError as error:
+            return _error_response(403, "forbidden", error)
+        return HttpResponse(200, {"items": [chapter_metadata_to_dict(item) for item in versions]})
+
+
 class WriteChapterStrategy:
     def __init__(self, use_cases: ChapterContentUseCases) -> None:
         self._use_cases = use_cases
@@ -248,6 +319,24 @@ class WriteChapterStrategy:
         return HttpResponse(201, chapter_content_to_dict(content))
 
 
+class PublishChapterStrategy:
+    def __init__(self, use_cases: ChapterMetadataUseCases) -> None:
+        self._use_cases = use_cases
+
+    def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
+        assert user is not None
+        ids = ChapterIds.from_params(path_params)
+        try:
+            chapter = self._use_cases.publish_chapter(user, ids.novel, ids.chapter)
+        except NotFoundError as error:
+            return _error_response(404, "not_found", error)
+        except ForbiddenError as error:
+            return _error_response(403, "forbidden", error)
+        except ConflictError as error:
+            return _error_response(409, "conflict", error)
+        return HttpResponse(200, chapter_to_dict(chapter))
+
+
 class ChapterIds:
     def __init__(self, novel: NovelId, chapter: ChapterId) -> None:
         self.novel = novel
@@ -266,10 +355,11 @@ def build_strategies(
     strategies: dict[str, RequestStrategy] = {
         "health": HealthStrategy(),
         "list_novels": ListNovelsStrategy(use_cases),
-        "create_novel": CreateNovelStrategy(use_cases),
         "get_novel": GetNovelStrategy(use_cases),
-        "update_draft": UpdateDraftStrategy(use_cases),
-        "publish_novel": PublishNovelStrategy(use_cases),
+        "list_manuscripts": ListManuscriptsStrategy(use_cases),
+        "create_manuscript": CreateNovelStrategy(use_cases),
+        "get_manuscript": GetManuscriptStrategy(use_cases),
+        "update_manuscript": UpdateDraftStrategy(use_cases),
         "list_library": ListLibraryStrategy(use_cases),
         "add_favorite": AddFavoriteStrategy(use_cases),
         "remove_favorite": RemoveFavoriteStrategy(use_cases),
@@ -279,14 +369,18 @@ def build_strategies(
             {
                 "get_chapter": GetChapterStrategy(content_use_cases),
                 "list_chapter_versions": ListChapterVersionsStrategy(content_use_cases),
-                "write_chapter": WriteChapterStrategy(content_use_cases),
+                "get_manuscript_chapter": GetManuscriptChapterStrategy(content_use_cases),
+                "list_manuscript_chapter_versions": ListManuscriptChapterVersionsStrategy(content_use_cases),
+                "write_manuscript_chapter": WriteChapterStrategy(content_use_cases),
             }
         )
     if chapter_use_cases is not None:
         strategies.update(
             {
                 "list_chapters": ListChaptersStrategy(chapter_use_cases),
-                "create_chapter": CreateChapterStrategy(chapter_use_cases),
+                "list_manuscript_chapters": ListManuscriptChaptersStrategy(chapter_use_cases),
+                "create_manuscript_chapter": CreateChapterStrategy(chapter_use_cases),
+                "publish_chapter": PublishChapterStrategy(chapter_use_cases),
             }
         )
     return strategies

@@ -152,31 +152,31 @@ def test_mysql_http_composition_persists_chapters_using_sql_novel_authorization(
         )
     )
     owner = HttpApplication(
-        _Authenticator(UserContext(UserId("author-1"))),
+        _Authenticator(UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}))),
         build_mysql_http_strategies(sessions, content_storage=InMemoryContentStorage()),
     )
 
     created = owner.handle(
         HttpRequest(
             method="POST",
-            path="/novels/persisted-novel/chapters",
+            path="/manuscripts/persisted-novel/chapters",
             body={"title": "Opening"},
         )
     )
     listed_after_recomposition = HttpApplication(
-        _Authenticator(UserContext(UserId("author-1"))),
+        _Authenticator(UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}))),
         build_mysql_http_strategies(sessions, content_storage=InMemoryContentStorage()),
-    ).handle(HttpRequest(method="GET", path="/novels/persisted-novel/chapters"))
+    ).handle(HttpRequest(method="GET", path="/manuscripts/persisted-novel/chapters"))
     forbidden = HttpApplication(
         _Authenticator(UserContext(UserId("reader-1"))),
         build_mysql_http_strategies(sessions, content_storage=InMemoryContentStorage()),
-    ).handle(HttpRequest(method="GET", path="/novels/persisted-novel/chapters"))
+    ).handle(HttpRequest(method="GET", path="/manuscripts/persisted-novel/chapters"))
 
     assert created.status_code == 201
     assert created.body["displayOrder"] == 1
     assert listed_after_recomposition.status_code == 200
     assert listed_after_recomposition.body["items"] == [created.body]
-    assert forbidden.status_code == 404
+    assert forbidden.status_code == 403
 
 
 def test_mysql_http_composition_requires_s3_bucket_without_storage_override(monkeypatch: pytest.MonkeyPatch) -> None:
