@@ -145,13 +145,18 @@ uvicorn albedo_novels_local.app:app --reload --port 8000
 
 The public `GET /health` endpoint returns the service health payload. When
 `NOVELS_DB_URL` is unset, the authenticated `GET /novels` endpoint serves the
-deterministic seeded in-memory DAO data, including drafts. When it is set, the
-same endpoint returns the novels persisted in the configured SQL database with
-`limit` and `offset` pagination. The
-authenticated `GET /novels/{novelId}` endpoint returns a single novel when the
-caller is allowed to read it (published novels for any reader, draft novels
-for the owner or an editor/admin) and maps missing or forbidden novels to
-`404` and `403` respectively.
+deterministic seeded in-memory data. When it is set, the same endpoint reads
+the configured SQL database with `limit` and `offset` pagination. In both
+modes, the catalog contains only published novels with at least one published
+chapter and orders those books by library-favorite count, highest first, with
+the novel ID as a deterministic tie-breaker. Draft books and published books
+without a published chapter are omitted.
+
+The authenticated `GET /novels/{novelId}` endpoint returns a single novel when
+the caller is allowed to read it. Readers can open a published novel only when
+it has a published chapter; its owner or an editor/admin can still open the
+manuscript while it is hidden from the catalog. Hidden and missing novels both
+return `404`, so direct IDs do not reveal unpublished work.
 The authenticated `POST /novels` endpoint validates a title and optional ISBN,
 creates a draft owned by the authenticated user, and returns the created novel.
 The authenticated `PATCH /novels/{novelId}` endpoint updates the title and/or
@@ -164,7 +169,8 @@ endpoint accepts drafts and returns the published novel with `200`; it returns
 `401` without authentication, `403` for other roles, `404` when the novel does
 not exist, and `409` when the novel is already published. The editor/admin
 authorization is enforced in the core use case and applies equally to the
-local and Lambda adapters.
+local and Lambda adapters. Publishing the novel alone does not add it to the
+catalog: it also needs at least one published chapter.
 
 ### Publishing workflow
 
@@ -183,13 +189,13 @@ Clients should present `403` as an authorization error and `409` as a stale
 state requiring a refresh. A future review workflow would require a separate
 API and domain decision rather than changing the meaning of this endpoint.
 
-The authenticated `PUT /library/{novelId}/favorite` endpoint adds a readable
-novel to the current user's library. Repeating the request is idempotent and
+The authenticated `PUT /library/{novelId}/favorite` endpoint adds a visible
+published book to the current user's library. Repeating the request is idempotent and
 returns the existing favorite. The in-memory composition keeps favorites in
 memory; the MySQL composition uses the `library_entries` table. The authenticated
 `GET /library` endpoint returns the current user's readable favorites as
 `{"items":[{"novel": <novel representation>, "favoritedAt": <timestamp>}]}`.
-Stale entries for deleted or no-longer-readable novels are omitted.
+Stale entries for deleted or no-longer-visible novels are omitted.
 The authenticated `DELETE /library/{novelId}/favorite` endpoint removes the
 favorite for the current user and returns `204 No Content`; repeating the
 request is safe and returns the same response.
@@ -198,14 +204,16 @@ request is safe and returns the same response.
 
 Chapter navigation metadata is stored separately from chapter bodies. The
 authenticated `GET /novels/{novelId}/chapters` endpoint returns
-`{"items":[{"novelId":"...","chapterId":"...","title":"...","displayOrder":1}]}`
-in ascending display order. The authenticated
+`{"items":[{"novelId":"...","chapterId":"...","title":"...","displayOrder":1,"status":"draft"}]}`
+in ascending display order. New chapters are drafts. Owners and editor/admin
+users can list all chapters for manuscript work; readers receive only published
+chapters when the parent book is visible. The authenticated
 `POST /novels/{novelId}/chapters` endpoint accepts `{"title":"..."}` and
 returns the created chapter metadata with `201`; chapter IDs are stable and can
 be passed to the content routes below. Titles must be non-empty strings of at
 most 255 characters. Owners and editor/admin users can manage chapter
-metadata; listing follows the novel's read permissions. Missing novels return
-`404`, forbidden actions return `403`, and invalid titles return `400`.
+metadata. Hidden books and chapters return `404`, forbidden actions return
+`403`, and invalid titles return `400`.
 
 Chapter bodies are kept behind a separate content storage port so they do not
 become part of the chapter metadata model. Tests and direct local runs without
@@ -221,9 +229,10 @@ versions in S3. These adapters support the same authenticated routes:
 - `PUT /novels/{novelId}/chapters/{chapterId}` with `{"body": "..."}` creates
   the next immutable version and returns it.
 
-Published chapter content is readable by any authenticated reader; draft
-content is readable by its owner or an editor/admin. Owners and editor/admin
-users may write content. S3 uses keys shaped like
+Published chapter content is readable by any authenticated reader when its
+book is visible; draft content is readable only through the owner or
+editor/admin path. Readers receive `404` for draft chapters and chapters of
+hidden books. Owners and editor/admin users may write content. S3 uses keys shaped like
 `novels/{novelId}/chapters/{chapterId}/versions/{version}.json`. Each object
 stores the body and author/timestamp metadata; the API response is unchanged.
 The Lambda role needs `s3:PutObject` and `s3:GetObject` on
@@ -236,7 +245,9 @@ writes and `kms:Decrypt` for reads, scoped to that key.
 
 Novel persistence stores lightweight metadata only. The `novels` table contains
 the title, author ID, publication status, ISBN, timestamps, and last modifier;
-the `chapters` table contains chapter IDs, titles, and display order. Chapter
+the `chapters` table contains chapter IDs, titles, display order, and
+publication status. An existing database gets the status column with a `draft`
+default, keeping old chapters private until publication. Chapter
 bodies, covers, introductions, and full text belong in resource/content
 storage. The schema is in
 `src/albedo_novels_infrastructure/persistence/schema.sql`.

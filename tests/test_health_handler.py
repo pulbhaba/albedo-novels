@@ -100,7 +100,7 @@ def test_publish_route_rejects_republishing_an_existing_publication() -> None:
 def test_get_novels_returns_paginated_list_when_authenticated() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=object(),
+        return_value=UserContext(UserId("viewer-1")),
     ):
         response = lambda_handler(
             _event("GET", "/novels", headers={"authorization": "Bearer access-token"}, query={"limit": "2"}),
@@ -109,10 +109,10 @@ def test_get_novels_returns_paginated_list_when_authenticated() -> None:
 
     assert response["statusCode"] == 200
     body = json.loads(response["body"])
-    assert body["total"] == 4
+    assert body["total"] == 3
     assert body["limit"] == 2
     assert body["offset"] == 0
-    assert [item["id"] for item in body["items"]] == ["novel-004", "novel-003"]
+    assert [item["id"] for item in body["items"]] == ["novel-001", "novel-002"]
     sample = body["items"][0]
     assert set(sample.keys()) == {
         "id",
@@ -223,7 +223,7 @@ def test_publish_route_returns_401_when_bearer_missing() -> None:
 def test_get_novels_clamps_oversized_limit() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=object(),
+        return_value=UserContext(UserId("viewer-1")),
     ):
         response = lambda_handler(
             _event("GET", "/novels", headers={"authorization": "Bearer access-token"}, query={"limit": "1000"}),
@@ -237,7 +237,7 @@ def test_get_novels_clamps_oversized_limit() -> None:
 def test_get_novel_returns_published_novel_payload_when_authenticated() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=object(),
+        return_value=UserContext(UserId("viewer-1")),
     ):
         response = lambda_handler(
             _event("GET", "/novels/novel-001", headers={"authorization": "Bearer access-token"}),
@@ -254,7 +254,7 @@ def test_get_novel_returns_published_novel_payload_when_authenticated() -> None:
 def test_get_novel_returns_404_for_missing_novel() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=object(),
+        return_value=UserContext(UserId("viewer-1")),
     ):
         response = lambda_handler(
             _event("GET", "/novels/novel-missing", headers={"authorization": "Bearer access-token"}),
@@ -305,8 +305,8 @@ def test_add_favorite_rejects_an_unreadable_draft() -> None:
             None,
         )
 
-    assert response["statusCode"] == 403
-    assert json.loads(response["body"])["error"] == "forbidden"
+    assert response["statusCode"] == 404
+    assert json.loads(response["body"])["error"] == "not_found"
 
 
 def test_list_library_returns_current_users_favorites(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -413,7 +413,8 @@ def test_chapter_metadata_routes_return_canonical_ids_in_display_order(monkeypat
     second_body = json.loads(second["body"])
     listed_body = json.loads(listed["body"])
     assert first["statusCode"] == 201
-    assert set(first_body) == {"novelId", "chapterId", "title", "displayOrder"}
+    assert set(first_body) == {"novelId", "chapterId", "title", "displayOrder", "status"}
+    assert first_body["status"] == "draft"
     assert first_body["displayOrder"] == 1
     assert second["statusCode"] == 201
     assert listed["statusCode"] == 200

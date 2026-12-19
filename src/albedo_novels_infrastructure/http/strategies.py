@@ -378,6 +378,7 @@ def chapter_to_dict(chapter: Chapter) -> dict[str, Any]:
         "chapterId": chapter.chapter_id,
         "title": chapter.title,
         "displayOrder": chapter.display_order,
+        "status": chapter.status.value,
     }
 
 

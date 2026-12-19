@@ -82,6 +82,9 @@ class LibraryRepository(Protocol):
     def list_by_user(self, user_id: UserId) -> list[object]:
         """List library entries for one user."""
 
+    def count_by_novel(self, novel_id: NovelId) -> int:
+        """Count the users who have favorited a novel."""
+
 
 class IdGenerator(Protocol):
     def new_id(self) -> str:

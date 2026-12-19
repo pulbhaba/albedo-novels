@@ -84,11 +84,13 @@ class NovelUseCases:
         library: LibraryRepository,
         ids: IdGenerator,
         clock: Clock,
+        chapters: ChapterRepository | None = None,
     ) -> None:
         self._novels = novels
         self._library = library
         self._ids = ids
         self._clock = clock
+        self._chapters = chapters
 
     def create_novel(self, user: UserContext, command: CreateNovelCommand) -> Novel:
         now = self._clock.utcnow_iso()
@@ -134,8 +136,8 @@ class NovelUseCases:
 
     def add_favorite(self, user: UserContext, novel_id: NovelId) -> LibraryEntry:
         novel = self._load_novel(novel_id)
-        if not novel.is_readable_by(user):
-            raise ForbiddenError("Novel is not readable by the current user.")
+        if not self._is_publicly_visible(novel):
+            raise NotFoundError("Novel was not found.")
 
         entry = LibraryEntry(
             user_id=user.user_id,
@@ -149,29 +151,52 @@ class NovelUseCases:
         self._library.delete(user.user_id, novel_id)
 
     def list_library(self, user: UserContext) -> list[LibraryNovel]:
-        """Return this user's readable favorites in repository order.
+        """Return this user's publicly readable favorites in repository order.
 
-        Library rows can outlive a novel or become unreadable after a status
-        change, so those rows are intentionally omitted from the view.
+        Library rows can outlive a novel or lose public visibility, so those
+        rows are intentionally omitted from the view.
         """
         items: list[LibraryNovel] = []
         for entry in self._library.list_by_user(user.user_id):
             novel = self._novels.get(entry.novel_id)
-            if novel is not None and novel.is_readable_by(user):
+            if novel is not None and self._is_publicly_visible(novel):
                 items.append(LibraryNovel(novel=novel, favorited_at=entry.created_at))
         return items
 
     def list_novels(self, query: ListNovelsQuery) -> NovelListPage:
         limit, offset = _normalize_pagination(query.limit, query.offset)
-        items = self._novels.list_all(limit=limit, offset=offset)
-        total = self._novels.count_all()
-        return NovelListPage(items=items, total=total, limit=limit, offset=offset)
+        visible = [
+            novel for novel in self._novels.list_published()
+            if self._has_published_chapter(novel.id)
+        ]
+        visible.sort(key=lambda novel: (-self._library.count_by_novel(novel.id), novel.id))
+        return NovelListPage(
+            items=visible[offset : offset + limit],
+            total=len(visible),
+            limit=limit,
+            offset=offset,
+        )
 
     def get_novel(self, user: UserContext, novel_id: NovelId) -> Novel:
         novel = self._load_novel(novel_id)
-        if not novel.is_readable_by(user):
-            raise ForbiddenError("Novel is not readable by the current user.")
+        if not self._can_manage(novel, user) and not self._is_publicly_visible(novel):
+            raise NotFoundError("Novel was not found.")
         return novel
+
+    def _is_publicly_visible(self, novel: Novel) -> bool:
+        return (
+            novel.status == NovelStatus.PUBLISHED
+            and self._has_published_chapter(novel.id)
+        )
+
+    def _has_published_chapter(self, novel_id: NovelId) -> bool:
+        if self._chapters is None:
+            return False
+        return any(chapter.is_published for chapter in self._chapters.list_by_novel(novel_id))
+
+    @staticmethod
+    def _can_manage(novel: Novel, user: UserContext) -> bool:
+        return novel.author_id == user.user_id or user.can_publish
 
     def _load_novel(self, novel_id: NovelId) -> Novel:
         novel = self._novels.get(novel_id)
@@ -183,27 +208,34 @@ class NovelUseCases:
 class ChapterContentUseCases:
     """Authorize and coordinate versioned chapter body storage."""
 
-    def __init__(self, novels: NovelRepository, content: ContentStoragePort, clock: Clock) -> None:
+    def __init__(
+        self,
+        novels: NovelRepository,
+        content: ContentStoragePort,
+        clock: Clock,
+        chapters: ChapterRepository | None = None,
+    ) -> None:
         self._novels = novels
         self._content = content
         self._clock = clock
+        self._chapters = chapters
 
     def get_latest(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> ChapterContent:
-        self._authorize_read(user, novel_id)
+        self._authorize_read(user, novel_id, chapter_id)
         content = self._content.get_latest(novel_id, chapter_id)
         if content is None:
             raise NotFoundError("Chapter content was not found.")
         return content
 
     def get_version(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId, version: int) -> ChapterContent:
-        self._authorize_read(user, novel_id)
+        self._authorize_read(user, novel_id, chapter_id)
         content = self._content.get_version(novel_id, chapter_id, version)
         if content is None:
             raise NotFoundError("Chapter content was not found.")
         return content
 
     def list_versions(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> list[ChapterContentMetadata]:
-        self._authorize_read(user, novel_id)
+        self._authorize_read(user, novel_id, chapter_id)
         return self._content.list_versions(novel_id, chapter_id)
 
     def write(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId, body: str) -> ChapterContent:
@@ -221,10 +253,16 @@ class ChapterContentUseCases:
             created_by=user.user_id,
         ))
 
-    def _authorize_read(self, user: UserContext, novel_id: NovelId) -> None:
+    def _authorize_read(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> None:
         novel = self._load_novel(novel_id)
-        if not novel.is_readable_by(user):
-            raise ForbiddenError("Novel is not readable by the current user.")
+        if novel.author_id == user.user_id or user.can_publish:
+            return
+        if novel.status != NovelStatus.PUBLISHED or self._chapters is None:
+            raise NotFoundError("Chapter was not found.")
+        chapters = self._chapters.list_by_novel(novel_id)
+        chapter = next((item for item in chapters if item.chapter_id == chapter_id), None)
+        if chapter is None or not chapter.is_published:
+            raise NotFoundError("Chapter was not found.")
 
     def _load_novel(self, novel_id: NovelId) -> Novel:
         novel = self._novels.get(novel_id)
@@ -243,9 +281,12 @@ class ChapterMetadataUseCases:
 
     def list_chapters(self, user: UserContext, novel_id: NovelId) -> list[Chapter]:
         novel = self._load_novel(novel_id)
-        if not novel.is_readable_by(user):
-            raise ForbiddenError("Novel is not readable by the current user.")
-        return self._chapters.list_by_novel(novel_id)
+        chapters = self._chapters.list_by_novel(novel_id)
+        if novel.author_id == user.user_id or user.can_publish:
+            return chapters
+        if novel.status != NovelStatus.PUBLISHED or not any(chapter.is_published for chapter in chapters):
+            raise NotFoundError("Novel was not found.")
+        return [chapter for chapter in chapters if chapter.is_published]
 
     def create_chapter(self, user: UserContext, novel_id: NovelId, title: str) -> Chapter:
         novel = self._load_novel(novel_id)

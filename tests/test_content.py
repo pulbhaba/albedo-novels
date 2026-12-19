@@ -3,8 +3,12 @@ from __future__ import annotations
 import pytest
 
 from albedo_novels_core.application import ChapterContentUseCases, ForbiddenError, NotFoundError
-from albedo_novels_core.domain.models import ChapterId, Novel, NovelId, NovelStatus, UserContext, UserId
-from albedo_novels_infrastructure.persistence.in_memory import InMemoryContentStorage, InMemoryNovelRepository
+from albedo_novels_core.domain.models import Chapter, ChapterId, ChapterStatus, Novel, NovelId, NovelStatus, UserContext, UserId
+from albedo_novels_infrastructure.persistence.in_memory import (
+    InMemoryChapterRepository,
+    InMemoryContentStorage,
+    InMemoryNovelRepository,
+)
 
 
 class FixedClock:
@@ -23,16 +27,22 @@ def _novel(status: NovelStatus = NovelStatus.DRAFT) -> Novel:
     )
 
 
-def _use_cases(status: NovelStatus = NovelStatus.DRAFT) -> ChapterContentUseCases:
+def _use_cases(
+    status: NovelStatus = NovelStatus.DRAFT,
+    chapter_status: ChapterStatus = ChapterStatus.DRAFT,
+) -> ChapterContentUseCases:
     return ChapterContentUseCases(
         InMemoryNovelRepository([_novel(status)]),
         InMemoryContentStorage(),
         FixedClock(),
+        chapters=InMemoryChapterRepository([
+            Chapter(NovelId("novel-1"), ChapterId("chapter-1"), "Opening", 1, chapter_status),
+        ]),
     )
 
 
-def test_owner_writes_versions_and_readers_only_receive_metadata_in_listing() -> None:
-    use_cases = _use_cases(NovelStatus.PUBLISHED)
+def test_owner_writes_versions_and_readers_receive_published_chapter_content() -> None:
+    use_cases = _use_cases(NovelStatus.PUBLISHED, ChapterStatus.PUBLISHED)
     owner = UserContext(UserId("author-1"))
 
     first = use_cases.write(owner, NovelId("novel-1"), ChapterId("chapter-1"), "First draft")
@@ -48,10 +58,20 @@ def test_draft_content_is_private_and_writes_require_owner_or_editor() -> None:
     use_cases = _use_cases()
     reader = UserContext(UserId("reader-1"))
 
-    with pytest.raises(ForbiddenError):
+    with pytest.raises(NotFoundError):
         use_cases.get_latest(reader, NovelId("novel-1"), ChapterId("chapter-1"))
     with pytest.raises(ForbiddenError):
         use_cases.write(reader, NovelId("novel-1"), ChapterId("chapter-1"), "Nope")
 
     with pytest.raises(NotFoundError):
         use_cases.get_latest(UserContext(UserId("author-1")), NovelId("novel-1"), ChapterId("chapter-1"))
+
+
+def test_draft_chapter_body_is_hidden_even_when_its_novel_is_published() -> None:
+    use_cases = _use_cases(NovelStatus.PUBLISHED, ChapterStatus.DRAFT)
+    owner = UserContext(UserId("author-1"))
+    use_cases.write(owner, NovelId("novel-1"), ChapterId("chapter-1"), "Unpublished draft")
+
+    with pytest.raises(NotFoundError):
+        use_cases.get_latest(UserContext(UserId("reader-1")), NovelId("novel-1"), ChapterId("chapter-1"))
+    assert use_cases.get_latest(owner, NovelId("novel-1"), ChapterId("chapter-1")).body == "Unpublished draft"

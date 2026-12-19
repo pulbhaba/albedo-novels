@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from albedo_novels_core.application import ChapterContentUseCases, ChapterMetadataUseCases, NovelUseCases
 from albedo_novels_core.application.ports import ContentStoragePort
+from albedo_novels_core.domain.models import Chapter, ChapterId, ChapterStatus, NovelId
 from albedo_novels_infrastructure.aws.s3_content_storage import S3ContentStorage
 from albedo_novels_infrastructure.http.application import RequestStrategy
 from albedo_novels_infrastructure.http.strategies import build_strategies
@@ -28,7 +29,10 @@ from albedo_novels_infrastructure.persistence.sqlalchemy import (
 
 _LOCAL_LIBRARY = InMemoryLibraryRepository()
 _LOCAL_CONTENT = InMemoryContentStorage()
-_LOCAL_CHAPTERS = InMemoryChapterRepository()
+_LOCAL_CHAPTERS = InMemoryChapterRepository(
+    Chapter(NovelId(f"novel-00{index}"), ChapterId("chapter-1"), "Chapter 1", 1, ChapterStatus.PUBLISHED)
+    for index in range(1, 4)
+)
 DEFAULT_NOVELS_DB_URL = "mysql+mysqlconnector://root:test_pass@localhost:3306/novels"
 
 
@@ -45,6 +49,7 @@ def build_use_cases() -> NovelUseCases:
         library=_LOCAL_LIBRARY,
         ids=UuidIdGenerator(),
         clock=SystemClock(),
+        chapters=_LOCAL_CHAPTERS,
     )
 
 
@@ -53,6 +58,7 @@ def build_content_use_cases(content_storage: ContentStoragePort | None = None) -
         novels=dao_test(),
         content=content_storage if content_storage is not None else _local_content_storage(),
         clock=SystemClock(),
+        chapters=_LOCAL_CHAPTERS,
     )
 
 
@@ -88,21 +94,24 @@ def build_mysql_http_strategies(
     """Build HTTP strategies with SQL-backed novel and chapter metadata."""
     sessions = session_factory or _mysql_session_factory()
     novels = SqlAlchemyNovelRepository(sessions)
+    chapters = SqlAlchemyChapterRepository(sessions)
     return build_strategies(
         NovelUseCases(
             novels=novels,
             library=SqlAlchemyLibraryRepository(sessions),
             ids=UuidIdGenerator(),
             clock=SystemClock(),
+            chapters=chapters,
         ),
         ChapterContentUseCases(
             novels=novels,
             content=content_storage if content_storage is not None else _s3_content_storage(),
             clock=SystemClock(),
+            chapters=chapters,
         ),
         ChapterMetadataUseCases(
             novels=novels,
-            chapters=SqlAlchemyChapterRepository(sessions),
+            chapters=chapters,
             ids=UuidIdGenerator(),
         ),
     )
@@ -116,6 +125,7 @@ def build_mysql_use_cases() -> NovelUseCases:
         library=SqlAlchemyLibraryRepository(sessions),
         ids=UuidIdGenerator(),
         clock=SystemClock(),
+        chapters=SqlAlchemyChapterRepository(sessions),
     )
 
 

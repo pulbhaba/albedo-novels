@@ -41,8 +41,8 @@ class InMemoryContentStorage:
 class InMemoryChapterRepository:
     """Store chapter navigation metadata independently from chapter bodies."""
 
-    def __init__(self) -> None:
-        self._chapters: dict[tuple[NovelId, ChapterId], Chapter] = {}
+    def __init__(self, chapters: Iterable[Chapter] = ()) -> None:
+        self._chapters = {(chapter.novel_id, chapter.chapter_id): chapter for chapter in chapters}
 
     def save(self, chapter: Chapter) -> Chapter:
         self._chapters[(chapter.novel_id, chapter.chapter_id)] = chapter
@@ -105,3 +105,6 @@ class InMemoryLibraryRepository:
         entries = [entry for entry in self._entries.values() if entry.user_id == user_id]
         by_novel_id = sorted(entries, key=lambda entry: entry.novel_id)
         return sorted(by_novel_id, key=lambda entry: entry.created_at, reverse=True)
+
+    def count_by_novel(self, novel_id: NovelId) -> int:
+        return sum(1 for entry in self._entries.values() if entry.novel_id == novel_id)

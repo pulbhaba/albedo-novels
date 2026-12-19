@@ -4,11 +4,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from sqlalchemy import CheckConstraint, ForeignKey, Index, String, UniqueConstraint, create_engine, delete, func, select
+from sqlalchemy import CheckConstraint, ForeignKey, Index, String, UniqueConstraint, create_engine, delete, func, inspect, select
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
-from albedo_novels_core.domain.models import Chapter, ChapterId, LibraryEntry, Novel, NovelId, NovelStatus, UserId
+from albedo_novels_core.domain.models import Chapter, ChapterId, ChapterStatus, LibraryEntry, Novel, NovelId, NovelStatus, UserId
 
 
 class Base(DeclarativeBase):
@@ -44,11 +44,14 @@ class ChapterRow(Base):
     __tablename__ = "chapters"
     __table_args__ = (
         UniqueConstraint("novel_id", "display_order", name="chapters_novel_order_unique"),
+        CheckConstraint("status IN ('draft', 'published')", name="chapters_status_check"),
+        Index("chapters_novel_status_idx", "novel_id", "status"),
     )
     id: Mapped[str] = mapped_column(String(255), primary_key=True)
     novel_id: Mapped[str] = mapped_column(ForeignKey("novels.id", ondelete="CASCADE"), nullable=False)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     display_order: Mapped[int] = mapped_column(nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default=ChapterStatus.DRAFT.value)
 
 
 SessionFactory = Callable[[], Session]
@@ -79,6 +82,13 @@ def initialize_database_schema(database_url: str) -> None:
     engine = create_engine(url)
     try:
         Base.metadata.create_all(engine)
+        with engine.connect() as connection:
+            chapter_columns = {column["name"] for column in inspect(connection).get_columns("chapters")}
+            if "status" not in chapter_columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE chapters ADD COLUMN status VARCHAR(16) NOT NULL DEFAULT 'draft'"
+                )
+                connection.commit()
     finally:
         engine.dispose()
 
@@ -145,6 +155,13 @@ class SqlAlchemyLibraryRepository:
             rows = session.scalars(select(LibraryEntryRow).where(LibraryEntryRow.user_id == str(user_id)).order_by(LibraryEntryRow.created_at.desc(), LibraryEntryRow.novel_id.asc())).all()
             return [LibraryEntry(UserId(row.user_id), NovelId(row.novel_id), row.created_at) for row in rows]
 
+    def count_by_novel(self, novel_id: NovelId) -> int:
+        with self._session_factory() as session:
+            statement = select(func.count()).select_from(LibraryEntryRow).where(
+                LibraryEntryRow.novel_id == str(novel_id)
+            )
+            return int(session.scalar(statement) or 0)
+
 
 class SqlAlchemyChapterRepository:
     def __init__(self, session_factory: SessionFactory) -> None:
@@ -152,14 +169,14 @@ class SqlAlchemyChapterRepository:
 
     def save(self, chapter: Chapter) -> Chapter:
         with self._session_factory() as session:
-            session.add(
-                ChapterRow(
-                    id=str(chapter.chapter_id),
-                    novel_id=str(chapter.novel_id),
-                    title=chapter.title,
-                    display_order=chapter.display_order,
-                )
-            )
+            row = session.get(ChapterRow, str(chapter.chapter_id))
+            if row is None:
+                row = ChapterRow(id=str(chapter.chapter_id))
+                session.add(row)
+            row.novel_id = str(chapter.novel_id)
+            row.title = chapter.title
+            row.display_order = chapter.display_order
+            row.status = chapter.status.value
             session.commit()
         return chapter
 
@@ -176,6 +193,7 @@ class SqlAlchemyChapterRepository:
                     chapter_id=ChapterId(row.id),
                     title=row.title,
                     display_order=row.display_order,
+                    status=ChapterStatus(row.status),
                 )
                 for row in rows
             ]

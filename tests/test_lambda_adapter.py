@@ -55,7 +55,7 @@ def _v1_event(
 def test_lambda_maps_api_gateway_v1_event_to_paginated_json_response() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=object(),
+        return_value=UserContext(UserId("viewer-1")),
     ):
         response = lambda_handler(
             _v1_event(
@@ -72,16 +72,16 @@ def test_lambda_maps_api_gateway_v1_event_to_paginated_json_response() -> None:
     assert json.loads(response["body"]) == {
         "items": [
             {
-                "id": "novel-003",
-                "title": "Saltwater Letters",
-                "authorId": "user-3",
-                "isbn": "978-000000003",
+                "id": "novel-002",
+                "title": "A Map for Forgetting",
+                "authorId": "user-2",
+                "isbn": "978-000000002",
                 "status": "published",
-                "createdAt": "2026-03-01T07:00:00+00:00",
-                "updatedAt": "2026-03-01T07:00:00+00:00",
+                "createdAt": "2026-02-18T18:05:00+00:00",
+                "updatedAt": "2026-02-22T08:42:00+00:00",
             }
         ],
-        "total": 4,
+        "total": 3,
         "limit": 1,
         "offset": 1,
     }
@@ -91,7 +91,7 @@ def test_lambda_adds_cors_headers_for_configured_origin(monkeypatch: pytest.Monk
     monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://reader.example")
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=object(),
+        return_value=UserContext(UserId("viewer-1")),
     ):
         response = lambda_handler(
             _v2_event(
@@ -146,7 +146,7 @@ def test_lambda_does_not_allow_unconfigured_cors_preflight(monkeypatch: pytest.M
 def test_lambda_maps_invalid_pagination_to_safe_defaults() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=object(),
+        return_value=UserContext(UserId("viewer-1")),
     ):
         response = lambda_handler(
             _v2_event(
