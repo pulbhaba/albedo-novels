@@ -43,14 +43,18 @@ suitable for the local stack and are pre-populated in
   tokens.
 - `AUTH_JWKS_URL` — JWKS endpoint used to verify token signatures. Defaults
   to `http://auth-api:8080/oauth2/jwks`, the in-stack auth-api endpoint.
+- `NOVELS_DB_URL` — SQLAlchemy connection URL for persistent novel, library,
+  and chapter metadata. Compose sets this to the `novels` schema on the shared
+  MySQL server. When it is unset, the local runner uses the in-memory
+  composition instead.
 - `NOVELS_CHAPTER_CONTENT_DIR` — directory for local chapter version files.
   Compose sets this to `/var/lib/albedo/novels/chapter-content` and mounts a
   named Docker volume there.
 - `CORS_ALLOWED_ORIGINS` — comma-separated browser origins allowed by the local
   adapter and Lambda responses. Defaults to no allowed origins.
 
-Override any of these in `infrastructure/.env` to point the novels service at
-an external auth deployment.
+Override these in `infrastructure/.env` to point the novels service at an
+external auth or database deployment.
 
 Once the stack is up, the local health endpoint mirrors the Lambda adapter:
 
@@ -118,14 +122,15 @@ pip install -e ".[local]"
 uvicorn albedo_novels_local.app:app --reload --port 8000
 ```
 
-The public `GET /health` endpoint returns the service health payload. The
-authenticated `GET /novels` endpoint currently serves the deterministic seeded
-DAO data, including drafts, with `limit` and `offset` pagination. The
+The public `GET /health` endpoint returns the service health payload. When
+`NOVELS_DB_URL` is unset, the authenticated `GET /novels` endpoint serves the
+deterministic seeded in-memory DAO data, including drafts. When it is set, the
+same endpoint returns the novels persisted in the configured SQL database with
+`limit` and `offset` pagination. The
 authenticated `GET /novels/{novelId}` endpoint returns a single novel when the
 caller is allowed to read it (published novels for any reader, draft novels
 for the owner or an editor/admin) and maps missing or forbidden novels to
-`404` and `403` respectively. Other routes return the planned-route `501`
-response until their core use cases are wired to persistence.
+`404` and `403` respectively.
 The authenticated `POST /novels` endpoint validates a title and optional ISBN,
 creates a draft owned by the authenticated user, and returns the created novel.
 The authenticated `PATCH /novels/{novelId}` endpoint updates the title and/or
@@ -159,7 +164,7 @@ API and domain decision rather than changing the meaning of this endpoint.
 
 The authenticated `PUT /library/{novelId}/favorite` endpoint adds a readable
 novel to the current user's library. Repeating the request is idempotent and
-returns the existing favorite. The local seeded composition keeps favorites in
+returns the existing favorite. The in-memory composition keeps favorites in
 memory; the MySQL composition uses the `library_entries` table. The authenticated
 `GET /library` endpoint returns the current user's readable favorites as
 `{"items":[{"novel": <novel representation>, "favoritedAt": <timestamp>}]}`.
@@ -222,11 +227,15 @@ models in the same persistence package implement the `novels`,
 The Lambda runner uses `build_mysql_http_strategies()` to wire the novel,
 library, and chapter metadata routes to SQLAlchemy repositories using
 `NOVELS_DB_URL` (default:
-`mysql+mysqlconnector://root:test_pass@localhost:3306/auth`). The local runner
-uses seeded novel data and in-memory metadata repositories. In the Compose
-stack, chapter bodies persist in the named Docker volume across container
-recreation; `docker compose down --volumes` removes that local data. Direct
-local runs without `NOVELS_CHAPTER_CONTENT_DIR` keep chapter bodies in memory.
+`mysql+mysqlconnector://root:test_pass@localhost:3306/novels`). The local
+runner uses the same MySQL-backed composition when `NOVELS_DB_URL` is set and
+keeps the seeded in-memory metadata composition when it is unset. In the
+Compose stack, `novels-api` targets the separate `novels` schema on the shared
+MySQL server and creates the schema and tables at startup if necessary. Novel
+metadata and favorites persist in the `mysql-data` volume; chapter bodies
+persist separately in the `novels-chapter-content` volume. `docker compose
+down --volumes` removes both local volumes. Direct local runs without
+`NOVELS_CHAPTER_CONTENT_DIR` keep chapter bodies in memory.
 Lambda requires
 `NOVELS_CHAPTER_CONTENT_BUCKET` to name an existing S3 bucket; the production
 composition fails during initialization if the setting is missing or invalid.

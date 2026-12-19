@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from functools import lru_cache
 import os
@@ -28,6 +29,14 @@ from albedo_novels_infrastructure.persistence.sqlalchemy import (
 _LOCAL_LIBRARY = InMemoryLibraryRepository()
 _LOCAL_CONTENT = InMemoryContentStorage()
 _LOCAL_CHAPTERS = InMemoryChapterRepository()
+DEFAULT_NOVELS_DB_URL = "mysql+mysqlconnector://root:test_pass@localhost:3306/novels"
+
+
+def configured_database_url(environment: Mapping[str, str] | None = None) -> str | None:
+    """Return the configured novels database URL, or None for in-memory mode."""
+    values = os.environ if environment is None else environment
+    database_url = values.get("NOVELS_DB_URL", "").strip()
+    return database_url or None
 
 
 def build_use_cases() -> NovelUseCases:
@@ -63,11 +72,20 @@ def build_http_strategies(content_storage: ContentStoragePort | None = None) -> 
     )
 
 
+def build_local_http_strategies(content_storage: ContentStoragePort | None = None) -> dict[str, RequestStrategy]:
+    """Use persistent MySQL metadata when configured, otherwise the in-memory adapters."""
+    if configured_database_url() is not None:
+        return build_mysql_http_strategies(
+            content_storage=content_storage if content_storage is not None else _local_content_storage()
+        )
+    return build_http_strategies(content_storage)
+
+
 def build_mysql_http_strategies(
     session_factory: SessionFactory | None = None,
     content_storage: ContentStoragePort | None = None,
 ) -> dict[str, RequestStrategy]:
-    """Build Lambda HTTP strategies with SQL-backed novel and chapter metadata."""
+    """Build HTTP strategies with SQL-backed novel and chapter metadata."""
     sessions = session_factory or _mysql_session_factory()
     novels = SqlAlchemyNovelRepository(sessions)
     return build_strategies(
@@ -116,7 +134,7 @@ def _mysql_session_factory() -> SessionFactory:
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
 
-    engine = create_engine(os.getenv("NOVELS_DB_URL", "mysql+mysqlconnector://root:test_pass@localhost:3306/auth"))
+    engine = create_engine(configured_database_url() or DEFAULT_NOVELS_DB_URL)
     return sessionmaker(bind=engine, expire_on_commit=False)
 
 
