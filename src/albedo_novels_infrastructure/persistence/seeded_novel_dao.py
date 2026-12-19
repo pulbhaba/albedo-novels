@@ -1,7 +1,7 @@
 """In-memory seeded novel DAO used for local development and tests."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable
 
 from albedo_novels_core.domain.models import (
@@ -9,6 +9,7 @@ from albedo_novels_core.domain.models import (
     ChapterContent,
     ChapterId,
     ChapterStatus,
+    Moderation,
     Novel,
     NovelId,
     NovelStatus,
@@ -20,6 +21,7 @@ from albedo_novels_infrastructure.persistence.in_memory import (
     InMemoryChapterRepository,
     InMemoryContentStorage,
     ensure_unique_isbn,
+    keep_stored_moderation,
 )
 
 
@@ -61,8 +63,16 @@ class SeededNovelDao:
 
     def save(self, novel: Novel) -> Novel:
         ensure_unique_isbn(novel, self._novels)
+        novel = keep_stored_moderation(novel, self.get(novel.id))
         self._novels = _ordered([existing for existing in self._novels if existing.id != novel.id] + [novel])
         return novel
+
+    def set_moderation(self, novel_id: NovelId, moderation: Moderation) -> bool:
+        novel = self.get(novel_id)
+        if novel is None:
+            return False
+        self._novels = [replace(item, moderation=moderation) if item.id == novel_id else item for item in self._novels]
+        return True
 
     def get(self, novel_id: NovelId) -> Novel | None:
         return next((novel for novel in self._novels if novel.id == novel_id), None)

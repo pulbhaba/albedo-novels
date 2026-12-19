@@ -22,6 +22,13 @@ class ChapterStatus(StrEnum):
     PUBLISHED = "published"
 
 
+class ModerationState(StrEnum):
+    """Whether administrators let readers see a published novel."""
+
+    PUBLISHED = "published"
+    TAKEN_DOWN = "taken_down"
+
+
 class CompletionStatus(StrEnum):
     """Whether the author is still writing the story."""
 
@@ -110,10 +117,33 @@ class UserContext:
         return self.has_role(ROLE_EDITOR)
 
     @property
+    def is_admin(self) -> bool:
+        return self.has_role(ROLE_ADMIN)
+
+    @property
     def display_name(self) -> str:
         """The sanitized ``name`` claim, falling back to the subject when unusable."""
         name = sanitize_display_name(self.claims.get("name")) if self.claims else None
         return name if name is not None else str(self.user_id)
+
+
+@dataclass(frozen=True)
+class Moderation:
+    """The latest administrator decision on a novel.
+
+    ``actor_id`` is the acting administrator's subject and ``at`` the time of
+    the last takedown or restore; both are ``None`` for a novel no
+    administrator has acted on. ``reason`` is set only while taken down.
+    """
+
+    state: ModerationState = ModerationState.PUBLISHED
+    reason: str | None = None
+    actor_id: UserId | None = None
+    at: str | None = None
+
+    @property
+    def is_taken_down(self) -> bool:
+        return self.state == ModerationState.TAKEN_DOWN
 
 
 @dataclass(frozen=True)
@@ -132,6 +162,13 @@ class Novel:
     tags: tuple[str, ...] = ()
     completion_status: CompletionStatus = CompletionStatus.ONGOING
     author_name: str | None = None
+    # Written only through ``NovelRepository.set_moderation``; ``save`` keeps
+    # the stored value so an author's write never undoes a takedown.
+    moderation: Moderation = Moderation()
+
+    @property
+    def is_taken_down(self) -> bool:
+        return self.moderation.is_taken_down
 
     @property
     def display_author_name(self) -> str:
@@ -178,13 +215,29 @@ class NovelSummary:
 
     @property
     def is_publicly_visible(self) -> bool:
-        return self.novel.status == NovelStatus.PUBLISHED and self.stats.published_chapter_count > 0
+        """Readers see a published novel with a published chapter that is not taken down."""
+        return (
+            self.novel.status == NovelStatus.PUBLISHED
+            and self.stats.published_chapter_count > 0
+            and not self.novel.is_taken_down
+        )
 
 
 @dataclass(frozen=True)
 class Genre:
+    """A genre; ``slug`` never changes. Retired genres stay on novels that have them."""
+
     slug: str
     name: str
+    retired: bool = False
+
+
+@dataclass(frozen=True)
+class GenreUsage:
+    """A genre with the number of novels (any status) classified under it."""
+
+    genre: Genre
+    novel_count: int = 0
 
 
 @dataclass(frozen=True)

@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Double,
     ForeignKey,
@@ -21,6 +22,7 @@ from sqlalchemy import (
     create_engine,
     delete,
     exists,
+    false,
     func,
     or_,
     select,
@@ -30,8 +32,8 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, aliased, mapped_column
 
-from albedo_novels_core.application.use_cases import DuplicateIsbnError
-from albedo_novels_core.domain.catalog import CatalogPage, CatalogQuery, CatalogSort
+from albedo_novels_core.application.errors import DuplicateGenreError, DuplicateIsbnError
+from albedo_novels_core.domain.catalog import CatalogPage, CatalogQuery, CatalogSort, ModerationQuery
 from albedo_novels_core.domain.metadata import ValidationError
 from albedo_novels_core.domain.models import (
     Chapter,
@@ -41,6 +43,8 @@ from albedo_novels_core.domain.models import (
     Genre,
     LatestChapter,
     LibraryEntry,
+    Moderation,
+    ModerationState,
     Novel,
     NovelId,
     NovelStats,
@@ -65,6 +69,7 @@ class NovelRow(Base):
         CheckConstraint("status IN ('draft', 'published')", name="novels_status_check"),
         Index("novels_status_created_idx", "status", "created_at"),
         Index("novels_author_created_idx", "author_id", "created_at"),
+        Index("novels_moderation_state_idx", "moderation_state"),
     )
     id: Mapped[str] = mapped_column(String(255), primary_key=True)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -80,6 +85,13 @@ class NovelRow(Base):
         String(16), nullable=False, default=CompletionStatus.ONGOING.value, server_default=CompletionStatus.ONGOING.value
     )
     author_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Administrator decisions; written only by ``set_moderation``.
+    moderation_state: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=ModerationState.PUBLISHED.value, server_default=ModerationState.PUBLISHED.value
+    )
+    moderation_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    moderated_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    moderated_at: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class LibraryEntryRow(Base):
@@ -135,16 +147,17 @@ class ReadingProgressRow(Base):
 
 class GenreRow(Base):
     __tablename__ = "genres"
-    slug: Mapped[str] = mapped_column(String(32), primary_key=True)
+    slug: Mapped[str] = mapped_column(String(40), primary_key=True)
     name: Mapped[str] = mapped_column(String(64), nullable=False)
     display_order: Mapped[int] = mapped_column(nullable=False)
+    retired: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
 
 
 class NovelGenreRow(Base):
     __tablename__ = "novel_genres"
     __table_args__ = (Index("novel_genres_genre_idx", "genre_slug"),)
     novel_id: Mapped[str] = mapped_column(ForeignKey("novels.id", ondelete="CASCADE"), primary_key=True)
-    genre_slug: Mapped[str] = mapped_column(ForeignKey("genres.slug"), primary_key=True)
+    genre_slug: Mapped[str] = mapped_column(String(40), ForeignKey("genres.slug"), primary_key=True)
     display_order: Mapped[int] = mapped_column(nullable=False)
 
 
@@ -259,6 +272,7 @@ class SqlAlchemyNovelRepository:
             row = session.get(NovelRow, str(novel.id))
             if row is None:
                 row = NovelRow(id=str(novel.id))
+                _copy_moderation_to_row(novel.moderation, row)
                 session.add(row)
             _copy_novel_to_row(novel, row)
             # Flush the novel first so the child rows' foreign keys resolve.
@@ -274,6 +288,15 @@ class SqlAlchemyNovelRepository:
                     raise DuplicateIsbnError(novel.isbn) from error
                 raise
         return novel
+
+    def set_moderation(self, novel_id: NovelId, moderation: Moderation) -> bool:
+        with self._session_factory() as session:
+            row = session.get(NovelRow, str(novel_id), with_for_update=True)
+            if row is None:
+                return False
+            _copy_moderation_to_row(moderation, row)
+            session.commit()
+            return True
 
     @staticmethod
     def _isbn_taken(session: Session, novel: Novel) -> bool:
@@ -346,6 +369,7 @@ class SqlAlchemyNovelQueries:
         statement, figures = _summary_statement()
         statement = statement.where(
             NovelRow.status == NovelStatus.PUBLISHED.value,
+            NovelRow.moderation_state == ModerationState.PUBLISHED.value,
             figures["published"] > 0,
         )
         if query.genre is not None:
@@ -379,6 +403,36 @@ class SqlAlchemyNovelQueries:
             rows = session.execute(statement.order_by(*order_by).limit(query.limit).offset(query.offset)).all()
             items = _summaries_from_rows(session, rows)
         return CatalogPage(items=items, total=total)
+
+    def search_moderation(self, query: ModerationQuery) -> CatalogPage:
+        statement, _ = _summary_statement()
+        statement = statement.where(NovelRow.status == NovelStatus.PUBLISHED.value)
+        if query.state is not None:
+            statement = statement.where(NovelRow.moderation_state == query.state.value)
+        if query.text:
+            pattern = _like_pattern(query.text)
+            statement = statement.where(
+                or_(
+                    func.lower(NovelRow.title).like(pattern, escape=_LIKE_ESCAPE),
+                    func.lower(func.coalesce(NovelRow.author_name, NovelRow.author_id)).like(pattern, escape=_LIKE_ESCAPE),
+                    NovelRow.id == query.text,
+                    NovelRow.author_id == query.text,
+                )
+            )
+        with self._session_factory() as session:
+            total = int(session.scalar(select(func.count()).select_from(statement.subquery())) or 0)
+            rows = session.execute(
+                statement.order_by(NovelRow.updated_at.desc(), NovelRow.id.asc()).limit(query.limit).offset(query.offset)
+            ).all()
+            items = _summaries_from_rows(session, rows)
+        return CatalogPage(items=items, total=total)
+
+    def genre_usage(self) -> dict[str, int]:
+        with self._session_factory() as session:
+            rows = session.execute(
+                select(NovelGenreRow.genre_slug, func.count()).group_by(NovelGenreRow.genre_slug)
+            ).all()
+        return {slug: int(count) for slug, count in rows}
 
 
 _LIKE_ESCAPE = "!"
@@ -447,10 +501,46 @@ class SqlAlchemyGenreRepository:
     def __init__(self, session_factory: SessionFactory) -> None:
         self._session_factory = session_factory
 
-    def list_genres(self) -> list[Genre]:
+    def list_genres(self, include_retired: bool = False) -> list[Genre]:
+        statement = select(GenreRow).order_by(GenreRow.display_order.asc(), GenreRow.slug.asc())
+        if not include_retired:
+            statement = statement.where(GenreRow.retired.is_(False))
         with self._session_factory() as session:
-            rows = session.scalars(select(GenreRow).order_by(GenreRow.display_order.asc(), GenreRow.slug.asc())).all()
-            return [Genre(slug=row.slug, name=row.name) for row in rows]
+            return [_genre_from_row(row) for row in session.scalars(statement).all()]
+
+    def get(self, slug: str) -> Genre | None:
+        with self._session_factory() as session:
+            row = session.get(GenreRow, slug)
+            return _genre_from_row(row) if row is not None else None
+
+    def create(self, genre: Genre) -> Genre:
+        """Append the genre; the primary key turns a concurrent duplicate into ``DuplicateGenreError``."""
+        with self._session_factory() as session:
+            if session.get(GenreRow, genre.slug) is not None:
+                raise DuplicateGenreError(genre.slug)
+            last = session.scalar(select(func.max(GenreRow.display_order)))
+            session.add(GenreRow(slug=genre.slug, name=genre.name, display_order=int(last or 0) + 1, retired=genre.retired))
+            try:
+                session.commit()
+            except IntegrityError as error:
+                session.rollback()
+                raise DuplicateGenreError(genre.slug) from error
+        return genre
+
+    def update(self, genre: Genre) -> Genre:
+        with self._session_factory() as session:
+            session.execute(
+                update(GenreRow)
+                .where(GenreRow.slug == genre.slug)
+                .values(name=genre.name, retired=genre.retired)
+                .execution_options(synchronize_session=False)
+            )
+            session.commit()
+        return genre
+
+
+def _genre_from_row(row: GenreRow) -> Genre:
+    return Genre(slug=row.slug, name=row.name, retired=bool(row.retired))
 
 
 class SqlAlchemyLibraryRepository:
@@ -865,6 +955,13 @@ def _copy_novel_to_row(novel: Novel, row: NovelRow) -> None:
     row.author_name = novel.author_name
 
 
+def _copy_moderation_to_row(moderation: Moderation, row: NovelRow) -> None:
+    row.moderation_state = moderation.state.value
+    row.moderation_reason = moderation.reason
+    row.moderated_by = str(moderation.actor_id) if moderation.actor_id is not None else None
+    row.moderated_at = moderation.at
+
+
 def _replace_classifications(session: Session, novel: Novel) -> None:
     session.execute(delete(NovelGenreRow).where(NovelGenreRow.novel_id == str(novel.id)))
     session.execute(delete(NovelTagRow).where(NovelTagRow.novel_id == str(novel.id)))
@@ -910,4 +1007,10 @@ def _novel_from_row(row: NovelRow, genres: tuple[str, ...] = (), tags: tuple[str
         tags=tags,
         completion_status=CompletionStatus(row.completion_status or CompletionStatus.ONGOING.value),
         author_name=row.author_name,
+        moderation=Moderation(
+            state=ModerationState(row.moderation_state or ModerationState.PUBLISHED.value),
+            reason=row.moderation_reason,
+            actor_id=UserId(row.moderated_by) if row.moderated_by else None,
+            at=row.moderated_at,
+        ),
     )

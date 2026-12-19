@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from albedo_novels_core.domain.models import CompletionStatus, NovelSummary
+from albedo_novels_core.domain.models import CompletionStatus, ModerationState, NovelStatus, NovelSummary
 
 
 class CatalogSort(StrEnum):
@@ -94,3 +94,42 @@ def sort_catalog(items: Sequence[NovelSummary], sort: CatalogSort) -> list[Novel
     for key, descending in reversed(_SORT_KEYS[sort]):
         ordered.sort(key=key, reverse=descending)
     return ordered
+
+
+@dataclass(frozen=True)
+class ModerationQuery:
+    """Filters and page of the administrators' novel list.
+
+    The list holds every novel that has ever been published (status
+    ``published``, whether taken down or not); draft-only novels never appear.
+    ``text`` matches case-insensitively as a substring of the title or author
+    name, or exactly as the novel ID or author ID. ``state`` is the
+    moderation state. Items are ordered by ``updatedAt`` (newest first), then ID.
+    """
+
+    text: str | None = None
+    state: ModerationState | None = None
+    limit: int = 20
+    offset: int = 0
+
+
+def matches_moderation_query(summary: NovelSummary, query: ModerationQuery) -> bool:
+    novel = summary.novel
+    if novel.status != NovelStatus.PUBLISHED:
+        return False
+    if query.state is not None and novel.moderation.state != query.state:
+        return False
+    if query.text:
+        needle = query.text.lower()
+        if not (
+            needle in novel.title.lower()
+            or needle in novel.display_author_name.lower()
+            or query.text in (novel.id, novel.author_id)
+        ):
+            return False
+    return True
+
+
+def sort_moderation(items: Sequence[NovelSummary]) -> list[NovelSummary]:
+    by_id = sorted(items, key=lambda item: item.novel.id)
+    return sorted(by_id, key=lambda item: item.novel.updated_at, reverse=True)

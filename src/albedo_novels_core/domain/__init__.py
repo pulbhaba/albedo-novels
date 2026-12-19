@@ -5,13 +5,16 @@ application layer.
 """
 from __future__ import annotations
 
-from albedo_novels_core.domain.catalog import CatalogPage, CatalogQuery, CatalogSort
+from albedo_novels_core.domain.catalog import CatalogPage, CatalogQuery, CatalogSort, ModerationQuery
 from albedo_novels_core.domain.metadata import DEFAULT_GENRES, ValidationError
 from albedo_novels_core.domain.models import (
     ChapterStatus,
     CompletionStatus,
     Genre,
+    GenreUsage,
     LibraryEntry,
+    Moderation,
+    ModerationState,
     Novel,
     NovelId,
     NovelStats,
@@ -29,7 +32,11 @@ __all__ = [
     "CompletionStatus",
     "DEFAULT_GENRES",
     "Genre",
+    "GenreUsage",
     "LibraryEntry",
+    "Moderation",
+    "ModerationQuery",
+    "ModerationState",
     "Novel",
     "NovelId",
     "NovelStats",

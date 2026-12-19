@@ -6,6 +6,7 @@ normalized domain value, or raises :class:`ValidationError` naming the field.
 from __future__ import annotations
 
 from collections.abc import Sequence
+import re
 import unicodedata
 from urllib.parse import urlsplit
 
@@ -30,7 +31,7 @@ class ValidationError(ValueError):
 
 
 # The initial genre catalogue. The SQL seed migration and the in-memory genre
-# repository both start from this list; administrators will manage it later.
+# repository both start from this list; administrators manage it afterwards.
 DEFAULT_GENRES: tuple[Genre, ...] = (
     Genre("fantasy", "Fantasy"),
     Genre("sci-fi", "Science Fiction"),
@@ -174,6 +175,54 @@ def parse_reading_position(value: object, field: str = "position") -> float | No
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
         raise ValidationError(field, f"{field} must be a number from 0 to 1, or null.")
     return float(value)
+
+
+MAX_GENRE_SLUG_LENGTH = 40
+MAX_GENRE_NAME_LENGTH = 60
+_GENRE_SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
+
+def parse_genre_slug(value: object, field: str = "slug") -> str:
+    """A new genre's slug: lower-case words of letters and digits joined by single hyphens."""
+    if not isinstance(value, str) or not _GENRE_SLUG.fullmatch(value.strip()):
+        raise ValidationError(
+            field,
+            f"{field} must be lower-case letters and digits in words joined by single hyphens, "
+            "for example science-fiction.",
+        )
+    slug = value.strip()
+    if len(slug) > MAX_GENRE_SLUG_LENGTH:
+        raise ValidationError(field, f"{field} must be {MAX_GENRE_SLUG_LENGTH} characters or fewer.")
+    return slug
+
+
+def parse_genre_name(value: object, field: str = "name") -> str:
+    """A genre's display name: whitespace collapsed, 1 to 60 characters, no control characters."""
+    if not isinstance(value, str):
+        raise ValidationError(field, f"{field} is required and must be a non-empty string.")
+    name = " ".join(value.split())
+    if not name:
+        raise ValidationError(field, f"{field} is required and must be a non-empty string.")
+    if len(name) > MAX_GENRE_NAME_LENGTH:
+        raise ValidationError(field, f"{field} must be {MAX_GENRE_NAME_LENGTH} characters or fewer.")
+    if any(unicodedata.category(character)[0] == "C" for character in name):
+        raise ValidationError(field, f"{field} must not contain control or format characters.")
+    return name
+
+
+MAX_TAKEDOWN_REASON_LENGTH = 500
+
+
+def parse_takedown_reason(value: object, field: str = "reason") -> str:
+    """Why a novel was taken down: trimmed, 1 to 500 characters; line breaks are kept."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError(field, f"{field} is required and must be a non-empty string.")
+    reason = value.strip()
+    if len(reason) > MAX_TAKEDOWN_REASON_LENGTH:
+        raise ValidationError(field, f"{field} must be {MAX_TAKEDOWN_REASON_LENGTH} characters or fewer.")
+    if any(unicodedata.category(character) in {"Cc", "Cf"} and character not in "\r\n\t" for character in reason):
+        raise ValidationError(field, f"{field} must not contain control or format characters other than line breaks and tabs.")
+    return reason
 
 
 def _dedupe(values) -> tuple[str, ...]:

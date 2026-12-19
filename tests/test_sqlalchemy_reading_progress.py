@@ -259,11 +259,11 @@ def test_published_word_count_migration_and_backfill(tmp_path) -> None:
                     f" {words}, {'NULL' if published is None else published}, {latest})"
                 )
 
-        assert run_migrations(engine) == ["0008"]
+        assert run_migrations(engine, MIGRATIONS[:8]) == ["0008"]
         with engine.connect() as connection:
             counts = dict(connection.exec_driver_sql("SELECT id, published_word_count FROM chapters").all())
         assert counts == {"clean": 3, "pending": None, "draft": None}
-        assert run_migrations(engine) == []
+        assert run_migrations(engine, MIGRATIONS[:8]) == []
 
         content = InMemoryContentStorage()
         content.save(ChapterContent(NovelId("n"), ChapterId("pending"), 1, "Published two", "2026-01-01", UserId("author-1")))

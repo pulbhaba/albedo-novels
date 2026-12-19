@@ -23,12 +23,15 @@ from albedo_novels_core.application.ports import (
     ReadingQueries,
     UnitOfWork,
 )
-from albedo_novels_core.domain.catalog import DEFAULT_CATALOG_SORT, CatalogQuery, CatalogSort
+from albedo_novels_core.domain.catalog import DEFAULT_CATALOG_SORT, CatalogQuery, CatalogSort, ModerationQuery
 from albedo_novels_core.domain.metadata import (
     DEFAULT_GENRES,
     ValidationError,
     parse_chapter_id,
+    parse_genre_name,
+    parse_genre_slug,
     parse_reading_position,
+    parse_takedown_reason,
     require_known_genres,
 )
 from albedo_novels_core.domain.models import (
@@ -39,8 +42,11 @@ from albedo_novels_core.domain.models import (
     CompletionStatus,
     DEFAULT_CHAPTER_TITLE,
     Genre,
+    GenreUsage,
     LibraryEntry,
     LibraryNovel,
+    Moderation,
+    ModerationState,
     Novel,
     NovelId,
     NovelStats,
@@ -56,26 +62,13 @@ from albedo_novels_core.domain.models import (
     normalize_isbn,
     published_in_reading_order,
 )
-
-
-class NotFoundError(Exception):
-    """Raised when a requested resource does not exist."""
-
-
-class ForbiddenError(Exception):
-    """Raised when the current user cannot perform an action."""
-
-
-class ConflictError(Exception):
-    """Raised when a resource is in an incompatible state for an action."""
-
-
-class DuplicateIsbnError(ConflictError):
-    """Raised by a novel repository when another novel already uses an ISBN."""
-
-    def __init__(self, isbn: str | None = None) -> None:
-        super().__init__("Another novel already uses this ISBN.")
-        self.isbn = isbn
+from albedo_novels_core.application.errors import (
+    ConflictError,
+    DuplicateGenreError,
+    DuplicateIsbnError,
+    ForbiddenError,
+    NotFoundError,
+)
 
 
 def _require_reader(user: UserContext) -> None:
@@ -234,7 +227,8 @@ class NovelUseCases:
         _require_editor(user)
         novel = _load_owned_novel(self._novels, user, novel_id)
         if command.genres is not None:
-            self._require_known_genres(command.genres)
+            # A novel keeps a genre retired after it was assigned, so resubmitting it is allowed.
+            self._require_known_genres(command.genres, keep=novel.genres)
         updated = replace(
             novel,
             title=command.title if command.title is not None else novel.title,
@@ -320,7 +314,8 @@ class NovelUseCases:
         _require_reader(user)
         limit, offset = _normalize_pagination(query.limit, query.offset)
         if query.genre is not None:
-            self._require_known_genres([query.genre], field="genre")
+            # Retired genres still classify novels, so old filter links keep working.
+            self._require_known_genres([query.genre], field="genre", include_retired=True)
         text = query.text.strip() if query.text else None
         page = self._queries.search_catalog(
             CatalogQuery(
@@ -419,9 +414,19 @@ class NovelUseCases:
         found = self._queries.summaries([novel.id]).get(novel.id)
         return NovelSummary(novel, found.stats if found is not None else NovelStats())
 
-    def _require_known_genres(self, slugs: Sequence[str], field: str = "genres") -> None:
-        if slugs:
-            require_known_genres(slugs, self._genres.list_genres(), field)
+    def _require_known_genres(
+        self,
+        slugs: Sequence[str],
+        field: str = "genres",
+        include_retired: bool = False,
+        keep: Sequence[str] = (),
+    ) -> None:
+        """Reject unknown slugs; retired genres count only when included or already kept."""
+        if not slugs:
+            return
+        genres = self._genres.list_genres(include_retired=True)
+        allowed = [genre for genre in genres if include_retired or not genre.retired or genre.slug in keep]
+        require_known_genres(slugs, allowed, field)
 
 
 class NoTransaction:
@@ -625,6 +630,43 @@ def backfill_published_word_counts(
                 updated += 1
 
 
+def load_published_chapter(
+    chapters: ChapterRepository | None,
+    content: ContentStoragePort,
+    novel: Novel,
+    chapter_id: ChapterId,
+) -> PublishedChapter:
+    """The published body of a published chapter with its navigation; read-only.
+
+    Drafts and missing chapters raise :class:`NotFoundError`; the caller
+    decides whether the novel itself may be shown.
+    """
+    if chapters is None:
+        raise NotFoundError("Chapter was not found.")
+    chapter = chapters.get(novel.id, chapter_id)
+    if chapter is None or not chapter.is_published:
+        raise NotFoundError("Chapter was not found.")
+    chapter = _read_view(chapters, content, chapter)
+    version = chapter.visible_published_version
+    stored = content.get_version(novel.id, chapter_id, version) if version else None
+    if stored is None:
+        raise NotFoundError("Chapter content was not found.")
+    published = [item.chapter_id for item in published_in_reading_order(chapters.list_by_novel(novel.id))]
+    if chapter_id not in published:
+        # Unpublished or deleted while this request was running.
+        raise NotFoundError("Chapter was not found.")
+    index = published.index(chapter_id)
+    return PublishedChapter(
+        chapter,
+        stored,
+        number=index + 1,
+        total_published_chapters=len(published),
+        previous_chapter_id=published[index - 1] if index > 0 else None,
+        next_chapter_id=published[index + 1] if index + 1 < len(published) else None,
+        novel_title=novel.title,
+    )
+
+
 def _draft_body(content: ContentStoragePort | None, chapter: Chapter) -> str:
     if not chapter.latest_version or content is None:
         return ""
@@ -653,30 +695,9 @@ class ChapterContentUseCases:
         """The published body of a published chapter; drafts are hidden from readers."""
         _require_reader(user)
         novel = self._novels.get(novel_id)
-        if novel is None or novel.status != NovelStatus.PUBLISHED or self._chapters is None:
+        if novel is None or novel.status != NovelStatus.PUBLISHED or novel.is_taken_down:
             raise NotFoundError("Chapter was not found.")
-        chapter = self._chapters.get(novel_id, chapter_id)
-        if chapter is None or not chapter.is_published:
-            raise NotFoundError("Chapter was not found.")
-        chapter = _read_view(self._chapters, self._content, chapter)
-        version = chapter.visible_published_version
-        content = self._content.get_version(novel_id, chapter_id, version) if version else None
-        if content is None:
-            raise NotFoundError("Chapter content was not found.")
-        published = [item.chapter_id for item in published_in_reading_order(self._chapters.list_by_novel(novel_id))]
-        if chapter_id not in published:
-            # Unpublished or deleted while this request was running.
-            raise NotFoundError("Chapter was not found.")
-        index = published.index(chapter_id)
-        return PublishedChapter(
-            chapter,
-            content,
-            number=index + 1,
-            total_published_chapters=len(published),
-            previous_chapter_id=published[index - 1] if index > 0 else None,
-            next_chapter_id=published[index + 1] if index + 1 < len(published) else None,
-            novel_title=novel.title,
-        )
+        return load_published_chapter(self._chapters, self._content, novel, chapter_id)
 
     def get_draft(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> ChapterDraft:
         """The working draft; a chapter without a saved body has an empty one."""
@@ -791,7 +812,7 @@ class ChapterMetadataUseCases:
         _require_reader(user)
         novel = self._load_novel(novel_id)
         published = published_in_reading_order(self._chapters.list_by_novel(novel_id))
-        if novel.status != NovelStatus.PUBLISHED or not published:
+        if novel.status != NovelStatus.PUBLISHED or novel.is_taken_down or not published:
             raise NotFoundError("Novel was not found.")
         return [
             ReaderChapter(chapter, number, _published_word_count(self._chapters, self._content, chapter))
@@ -864,6 +885,10 @@ class ChapterMetadataUseCases:
             # Reload the novel under the chapter lock so a concurrent metadata
             # edit is not overwritten with a stale copy.
             novel = _load_owned_novel(self._novels, user, novel_id)
+            if novel.is_taken_down:
+                raise ConflictError(
+                    "This novel was taken down by an administrator; chapters cannot be published until it is restored."
+                )
             chapter = _derived_versions(content, chapter)
             if not chapter.title.strip():
                 raise ValidationError("title", "Give the chapter a title before publishing it.")
@@ -941,3 +966,153 @@ def _normalize_pagination(limit: int, offset: int) -> tuple[int, int]:
     if offset < 0:
         offset = 0
     return limit, offset
+
+
+def _require_admin(user: UserContext) -> None:
+    if not user.is_admin:
+        raise ForbiddenError("Moderation requires ROLE_ADMIN.")
+
+
+@dataclass(frozen=True)
+class ModerationNovelsQuery:
+    """The administrators' novel list: text search, moderation state, and page."""
+
+    text: str | None = None
+    state: ModerationState | None = None
+    limit: int = DEFAULT_LIST_LIMIT
+    offset: int = 0
+
+
+@dataclass(frozen=True)
+class ModeratedNovel:
+    """An ever-published novel as administrators see it: metadata and published chapters only."""
+
+    summary: NovelSummary
+    chapters: Sequence[ReaderChapter] = ()
+
+    @property
+    def novel(self) -> Novel:
+        return self.summary.novel
+
+
+class ModerationUseCases:
+    """Administration: take published novels down and back, and manage genres.
+
+    Every operation needs ``ROLE_ADMIN``, which grants nothing else.
+    Administrators see novels that have been published (status
+    ``published``), their metadata, and their published chapters; draft-only
+    novels, draft chapters, and unpublished bodies are never exposed. Reads
+    never write.
+    """
+
+    def __init__(
+        self,
+        novels: NovelRepository,
+        chapters: ChapterRepository,
+        content: ContentStoragePort,
+        clock: Clock,
+        queries: NovelQueries | None = None,
+        genres: GenreRepository | None = None,
+        library: LibraryRepository | None = None,
+    ) -> None:
+        self._novels = novels
+        self._chapters = chapters
+        self._content = content
+        self._clock = clock
+        if queries is None:
+            if library is None:
+                raise ValueError("Either queries or library is required.")
+            queries = PortBackedNovelQueries(novels, chapters, library)
+        self._queries = queries
+        self._genres = genres if genres is not None else StaticGenreRepository(DEFAULT_GENRES)
+
+    @staticmethod
+    def authorize(user: UserContext) -> None:
+        """Raise :class:`ForbiddenError` unless the caller is an administrator."""
+        _require_admin(user)
+
+    def list_novels(self, user: UserContext, query: ModerationNovelsQuery) -> NovelListPage:
+        _require_admin(user)
+        limit, offset = _normalize_pagination(query.limit, query.offset)
+        text = query.text.strip() if query.text else None
+        page = self._queries.search_moderation(
+            ModerationQuery(text=text or None, state=query.state, limit=limit, offset=offset)
+        )
+        return NovelListPage(items=list(page.items), total=page.total, limit=limit, offset=offset)
+
+    def get_novel(self, user: UserContext, novel_id: NovelId) -> ModeratedNovel:
+        """The novel with its published chapters in reading order (no drafts)."""
+        _require_admin(user)
+        summary = self._moderated_summary(novel_id)
+        published = published_in_reading_order(self._chapters.list_by_novel(novel_id))
+        return ModeratedNovel(
+            summary,
+            [ReaderChapter(chapter, number) for number, chapter in enumerate(published, start=1)],
+        )
+
+    def get_chapter(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> PublishedChapter:
+        """The published body of a published chapter, also while the novel is taken down."""
+        _require_admin(user)
+        summary = self._moderated_summary(novel_id)
+        return load_published_chapter(self._chapters, self._content, summary.novel, chapter_id)
+
+    def take_down(self, user: UserContext, novel_id: NovelId, reason: object) -> NovelSummary:
+        """Hide the novel from readers; repeating it replaces the reason, actor, and time."""
+        _require_admin(user)
+        text = parse_takedown_reason(reason)
+        self._moderated_summary(novel_id)
+        moderation = Moderation(ModerationState.TAKEN_DOWN, text, user.user_id, self._clock.utcnow_iso())
+        if not self._novels.set_moderation(novel_id, moderation):
+            raise NotFoundError("Novel was not found.")
+        return self._moderated_summary(novel_id)
+
+    def restore(self, user: UserContext, novel_id: NovelId) -> NovelSummary:
+        """Show the novel to readers again; a novel that is not taken down is left unchanged."""
+        _require_admin(user)
+        summary = self._moderated_summary(novel_id)
+        if not summary.novel.is_taken_down:
+            return summary
+        moderation = Moderation(ModerationState.PUBLISHED, None, user.user_id, self._clock.utcnow_iso())
+        if not self._novels.set_moderation(novel_id, moderation):
+            raise NotFoundError("Novel was not found.")
+        return self._moderated_summary(novel_id)
+
+    def list_genres(self, user: UserContext) -> list[GenreUsage]:
+        """Every genre, retired ones included, in display order with its novel count."""
+        _require_admin(user)
+        counts = self._queries.genre_usage()
+        return [GenreUsage(genre, counts.get(genre.slug, 0)) for genre in self._genres.list_genres(include_retired=True)]
+
+    def create_genre(self, user: UserContext, slug: object, name: object) -> GenreUsage:
+        """Add a genre at the end of the list; the slug can never change afterwards."""
+        _require_admin(user)
+        genre = Genre(parse_genre_slug(slug), parse_genre_name(name))
+        return GenreUsage(self._genres.create(genre), 0)
+
+    def update_genre(
+        self,
+        user: UserContext,
+        slug: str,
+        name: object = None,
+        retired: bool | None = None,
+    ) -> GenreUsage:
+        """Rename or retire (or bring back) a genre; ``None`` keeps a field."""
+        _require_admin(user)
+        genre = self._genres.get(slug)
+        if genre is None:
+            raise NotFoundError("Genre was not found.")
+        updated = replace(
+            genre,
+            name=parse_genre_name(name) if name is not None else genre.name,
+            retired=retired if retired is not None else genre.retired,
+        )
+        if updated != genre:
+            self._genres.update(updated)
+        return GenreUsage(updated, self._queries.genre_usage().get(slug, 0))
+
+    def _moderated_summary(self, novel_id: NovelId) -> NovelSummary:
+        """An ever-published novel; draft-only and missing novels are not found."""
+        summary = self._queries.summaries([novel_id]).get(novel_id)
+        if summary is None or summary.novel.status != NovelStatus.PUBLISHED:
+            raise NotFoundError("Novel was not found.")
+        return summary

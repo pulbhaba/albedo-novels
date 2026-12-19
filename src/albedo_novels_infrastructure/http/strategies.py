@@ -11,19 +11,22 @@ from albedo_novels_core.application import (
     CreateNovelCommand,
     ForbiddenError,
     ListNovelsQuery,
+    ModerationNovelsQuery,
+    ModerationUseCases,
     NotFoundError,
     NovelUseCases,
     SaveDraftCommand,
     SaveProgressCommand,
     UpdateNovelCommand,
 )
-from albedo_novels_core.application.use_cases import ChapterDraft, PublishedChapter
+from albedo_novels_core.application.use_cases import ChapterDraft, ModeratedNovel, PublishedChapter
 from albedo_novels_core.domain.catalog import DEFAULT_CATALOG_SORT, MAX_CATALOG_QUERY_LENGTH, CatalogSort
 from albedo_novels_core.domain.metadata import (
     ValidationError,
     parse_completion_status,
     parse_chapter_id,
     parse_cover_url,
+    parse_genre_name,
     parse_genre_slugs,
     parse_isbn,
     parse_reading_position,
@@ -38,9 +41,12 @@ from albedo_novels_core.domain.models import (
     ChapterId,
     CompletionStatus,
     Genre,
+    GenreUsage,
     LatestChapter,
     LibraryEntry,
     LibraryNovel,
+    Moderation,
+    ModerationState,
     NovelDetail,
     NovelId,
     NovelStatus,
@@ -358,10 +364,69 @@ class ChapterIds:
         return cls(NovelId(path_params["novel_id"]), ChapterId(path_params["chapter_id"]))
 
 
+def _moderation_strategies(moderation: ModerationUseCases) -> dict[str, RequestStrategy]:
+    """Administration routes. The role is checked before the request is validated."""
+
+    def list_novels(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+        moderation.authorize(user)
+        page = moderation.list_novels(user, _moderation_query(request.query))
+        return HttpResponse(
+            200,
+            {
+                "items": [moderated_novel_to_dict(item) for item in page.items],
+                "total": page.total,
+                "limit": page.limit,
+                "offset": page.offset,
+            },
+        )
+
+    def get_novel(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+        detail = moderation.get_novel(user, NovelId(params["novel_id"]))
+        return HttpResponse(200, moderated_novel_detail_to_dict(detail))
+
+    def get_chapter(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+        ids = ChapterIds.from_params(params)
+        return HttpResponse(200, published_chapter_to_dict(moderation.get_chapter(user, ids.novel, ids.chapter)))
+
+    def take_down(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+        moderation.authorize(user)
+        reason = _object_body(request.body).get("reason")
+        return HttpResponse(200, moderated_novel_to_dict(moderation.take_down(user, NovelId(params["novel_id"]), reason)))
+
+    def restore(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+        return HttpResponse(200, moderated_novel_to_dict(moderation.restore(user, NovelId(params["novel_id"]))))
+
+    def list_genres(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+        return HttpResponse(200, {"items": [genre_usage_to_dict(item) for item in moderation.list_genres(user)]})
+
+    def create_genre(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+        moderation.authorize(user)
+        fields = _object_body(request.body)
+        return HttpResponse(201, genre_usage_to_dict(moderation.create_genre(user, fields.get("slug"), fields.get("name"))))
+
+    def update_genre(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+        moderation.authorize(user)
+        name, retired = _genre_update_fields(request.body)
+        return HttpResponse(200, genre_usage_to_dict(moderation.update_genre(user, params["slug"], name, retired)))
+
+    actions: dict[str, Action] = {
+        "moderation_list_novels": list_novels,
+        "moderation_get_novel": get_novel,
+        "moderation_get_chapter": get_chapter,
+        "moderation_take_down": take_down,
+        "moderation_restore": restore,
+        "moderation_list_genres": list_genres,
+        "moderation_create_genre": create_genre,
+        "moderation_update_genre": update_genre,
+    }
+    return {name: UseCaseStrategy(action) for name, action in actions.items()}
+
+
 def build_strategies(
     use_cases: NovelUseCases,
     content_use_cases: ChapterContentUseCases | None = None,
     chapter_use_cases: ChapterMetadataUseCases | None = None,
+    moderation_use_cases: ModerationUseCases | None = None,
 ) -> dict[str, RequestStrategy]:
     strategies: dict[str, RequestStrategy] = {
         "health": HealthStrategy(),
@@ -391,6 +456,8 @@ def build_strategies(
         )
     )
     strategies.update(_chapter_strategies(content_use_cases, chapter_use_cases))
+    if moderation_use_cases is not None:
+        strategies.update(_moderation_strategies(moderation_use_cases))
     return strategies
 
 
@@ -448,16 +515,61 @@ def novel_to_dict(summary: NovelSummary) -> dict[str, Any]:
 
 
 def manuscript_to_dict(summary: NovelSummary) -> dict[str, Any]:
-    """The author's view: the reader view plus draft chapter figures."""
+    """The author's view: the reader view plus draft chapter figures and any takedown."""
     return {
         **novel_to_dict(summary),
         "chapterCount": summary.stats.chapter_count,
         "draftChapterCount": summary.stats.draft_chapter_count,
+        "moderation": author_moderation_to_dict(summary.novel.moderation),
+    }
+
+
+def author_moderation_to_dict(moderation: Moderation) -> dict[str, Any] | None:
+    """What the author sees: the takedown and its reason, without the administrator's identity."""
+    if not moderation.is_taken_down:
+        return None
+    return {"state": moderation.state.value, "reason": moderation.reason, "at": moderation.at}
+
+
+def moderation_to_dict(moderation: Moderation) -> dict[str, Any]:
+    """The administrators' view of the latest decision; ``by`` is the acting administrator's subject."""
+    return {
+        "state": moderation.state.value,
+        "reason": moderation.reason,
+        "at": moderation.at,
+        "by": moderation.actor_id,
+    }
+
+
+def moderated_novel_to_dict(summary: NovelSummary) -> dict[str, Any]:
+    """A novel in the administrators' list: reader metadata and published figures plus moderation."""
+    return {**novel_to_dict(summary), "moderation": moderation_to_dict(summary.novel.moderation)}
+
+
+def moderated_novel_detail_to_dict(detail: ModeratedNovel) -> dict[str, Any]:
+    """The list item plus the published chapters (no drafts, no bodies)."""
+    return {
+        **moderated_novel_to_dict(detail.summary),
+        "chapters": [
+            {
+                "number": item.number,
+                "chapterId": item.chapter_id,
+                "title": item.chapter.title,
+                "publishedAt": item.chapter.published_at,
+                "lastPublishedAt": item.chapter.last_published_at,
+            }
+            for item in detail.chapters
+        ],
     }
 
 
 def genre_to_dict(genre: Genre) -> dict[str, Any]:
     return {"slug": genre.slug, "name": genre.name}
+
+
+def genre_usage_to_dict(item: GenreUsage) -> dict[str, Any]:
+    """An administrator's genre row: the genre, whether it is retired, and how many novels use it."""
+    return {**genre_to_dict(item.genre), "retired": item.genre.retired, "novelCount": item.novel_count}
 
 
 _INTEGER = re.compile(r"[+-]?\d{1,18}")
@@ -509,6 +621,42 @@ def _catalog_query(query: Mapping[str, object]) -> ListNovelsQuery:
         completion_status=status,
         sort=sort,
     )
+
+
+def _moderation_query(query: Mapping[str, object]) -> ModerationNovelsQuery:
+    """Strictly parse the administrators' novel list parameters; any invalid value is a 400."""
+    text = _query_text(query, "q")
+    if text is not None and len(text) > MAX_CATALOG_QUERY_LENGTH:
+        raise ValidationError("q", f"q must be {MAX_CATALOG_QUERY_LENGTH} characters or fewer.")
+    state_value = _query_text(query, "state")
+    try:
+        state = ModerationState(state_value) if state_value is not None else None
+    except ValueError:
+        allowed = ", ".join(item.value for item in ModerationState)
+        raise ValidationError("state", f"state must be one of: {allowed}.") from None
+    return ModerationNovelsQuery(
+        text=text,
+        state=state,
+        limit=_query_int(query, "limit", DEFAULT_LIMIT, 1, MAX_LIMIT),
+        offset=_query_int(query, "offset", 0, 0, MAX_OFFSET),
+    )
+
+
+_GENRE_UPDATE_FIELDS = ("name", "retired")
+
+
+def _genre_update_fields(body: object) -> tuple[str | None, bool | None]:
+    """``name`` and ``retired`` are optional, but at least one is required; the slug never changes."""
+    fields = _object_body(body)
+    if "slug" in fields:
+        raise ValidationError("slug", "slug cannot be changed; create a new genre instead.")
+    if not any(field in fields for field in _GENRE_UPDATE_FIELDS):
+        raise ValidationError("body", "At least one of name, retired must be provided.")
+    name = parse_genre_name(fields["name"]) if "name" in fields else None
+    retired = fields.get("retired")
+    if "retired" in fields and not isinstance(retired, bool):
+        raise ValidationError("retired", "retired must be true or false.")
+    return name, retired
 
 
 def _create_novel_command(body: Mapping[str, object], author_id: UserId) -> CreateNovelCommand:

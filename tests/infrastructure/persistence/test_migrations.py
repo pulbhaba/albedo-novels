@@ -206,7 +206,7 @@ def test_chapter_lifecycle_migration_backfills_existing_chapters(legacy_url: str
                 "UPDATE chapters SET status = 'published', published_at = '2026-01-04' WHERE id = 'c-1'"
             )
 
-        assert run_migrations(engine) == ["0006", "0007", "0008"]
+        assert run_migrations(engine) == ALL_VERSIONS[5:]
         _assert_matches_models(engine)
         with engine.connect() as connection:
             rows = connection.exec_driver_sql(
@@ -246,3 +246,32 @@ def test_chapter_lifecycle_migration_backfills_existing_chapters(legacy_url: str
 class _Clock:
     def utcnow_iso(self) -> str:
         return "2026-12-20T00:00:00+00:00"
+
+
+def test_moderation_migration_leaves_every_novel_visible_and_genre_active(legacy_url: str) -> None:
+    engine = create_engine(legacy_url)
+    try:
+        assert run_migrations(engine, MIGRATIONS[:8]) == ALL_VERSIONS[:8]
+        with engine.begin() as connection:
+            connection.exec_driver_sql("INSERT INTO novel_genres VALUES ('n-old', 'fantasy', 1)")
+
+        assert run_migrations(engine) == ["0009"]
+        _assert_matches_models(engine)
+        assert "novels_moderation_state_idx" in {index["name"] for index in inspect(engine).get_indexes("novels")}
+        with engine.connect() as connection:
+            novels = connection.exec_driver_sql(
+                "SELECT id, moderation_state, moderation_reason, moderated_by, moderated_at FROM novels ORDER BY id"
+            ).all()
+            retired = set(connection.exec_driver_sql("SELECT retired FROM genres").scalars())
+        assert [tuple(row) for row in novels] == [
+            (novel_id, "published", None, None, None) for novel_id in ("n-dup", "n-none", "n-old", "n-x")
+        ]
+        assert retired == {0}
+        assert run_migrations(engine) == []
+
+        sessions = sessionmaker(bind=engine, expire_on_commit=False)
+        novel = SqlAlchemyNovelRepository(sessions).get(NovelId("n-old"))
+        assert (novel.is_taken_down, novel.genres) == (False, ("fantasy",))
+        assert len(SqlAlchemyGenreRepository(sessions).list_genres()) == len(DEFAULT_GENRES)
+    finally:
+        engine.dispose()
