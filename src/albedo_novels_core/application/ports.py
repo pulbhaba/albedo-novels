@@ -18,6 +18,7 @@ from albedo_novels_core.domain.models import (
     ChapterContent,
     ChapterContentMetadata,
     ChapterId,
+    CoverImage,
     Genre,
     Moderation,
     Novel,
@@ -54,6 +55,36 @@ class ContentStoragePort(Protocol):
 
     def delete_novel(self, novel_id: NovelId) -> None:
         """Remove every version of every chapter of one novel."""
+
+
+class CoverImageStoragePort(Protocol):
+    """Persist uploaded cover images, one immutable object per novel and content hash."""
+
+    def put(self, novel_id: NovelId, cover: CoverImage, data: bytes) -> None:
+        """Store the bytes of one cover; storing the same cover again is harmless."""
+
+    def get(self, novel_id: NovelId, cover: CoverImage) -> bytes | None:
+        """Return the stored bytes, or ``None`` when the object is missing."""
+
+    def delete(self, novel_id: NovelId, cover: CoverImage) -> None:
+        """Remove one cover; a missing object is not an error."""
+
+    def delete_novel(self, novel_id: NovelId) -> None:
+        """Remove every cover of one novel."""
+
+
+class ImageCodec(Protocol):
+    """Decode and re-encode images without coupling the core to an imaging library.
+
+    Both methods raise ``InvalidImageError`` when the bytes are not a valid
+    image of ``media_type``.
+    """
+
+    def dimensions(self, data: bytes, media_type: str) -> tuple[int, int]:
+        """Return ``(width, height)`` read from the image header, before decoding pixels."""
+
+    def reencode(self, data: bytes, media_type: str) -> bytes:
+        """Decode the image and encode it again in the same format, without metadata."""
 
 
 class ChapterRepository(Protocol):
@@ -128,12 +159,16 @@ class NovelRepository(Protocol):
     def save(self, novel: Novel) -> Novel:
         """Persist and return a novel.
 
-        The stored moderation is kept: ``novel.moderation`` is written only
-        for a new novel. Use :meth:`set_moderation` to change it.
+        The stored moderation and cover image are kept: ``novel.moderation``
+        and ``novel.cover_image`` are written only for a new novel. Use
+        :meth:`set_moderation` and :meth:`set_cover_image` to change them.
         """
 
     def set_moderation(self, novel_id: NovelId, moderation: Moderation) -> bool:
         """Record an administrator decision on one novel, changing nothing else; return whether it exists."""
+
+    def set_cover_image(self, novel_id: NovelId, cover: CoverImage | None) -> bool:
+        """Record or clear the uploaded cover of one novel, changing nothing else; return whether it exists."""
 
     def get(self, novel_id: NovelId, for_update: bool = False) -> Novel | None:
         """Load a novel by ID; ``for_update`` locks its row for the current transaction."""

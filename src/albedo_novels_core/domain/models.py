@@ -146,6 +146,29 @@ class Moderation:
         return self.state == ModerationState.TAKEN_DOWN
 
 
+COVER_IMAGE_EXTENSIONS: Mapping[str, str] = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
+
+
+@dataclass(frozen=True)
+class CoverImage:
+    """An uploaded cover: the SHA-256 of the stored bytes and their media type.
+
+    Stored objects are immutable; a new upload gets a new hash and so a new
+    file name and URL.
+    """
+
+    hash: str
+    media_type: str
+
+    @property
+    def extension(self) -> str:
+        return COVER_IMAGE_EXTENSIONS[self.media_type]
+
+    @property
+    def file_name(self) -> str:
+        return f"{self.hash}.{self.extension}"
+
+
 @dataclass(frozen=True)
 class Novel:
     id: NovelId
@@ -165,6 +188,9 @@ class Novel:
     # Written only through ``NovelRepository.set_moderation``; ``save`` keeps
     # the stored value so an author's write never undoes a takedown.
     moderation: Moderation = Moderation()
+    # Written only through ``NovelRepository.set_cover_image``; ``save`` keeps
+    # the stored value so a metadata edit never undoes an upload.
+    cover_image: CoverImage | None = None
 
     @property
     def is_taken_down(self) -> bool:
