@@ -168,7 +168,7 @@ def test_mysql_http_composition_persists_chapters_using_sql_novel_authorization(
         build_mysql_http_strategies(sessions, content_storage=InMemoryContentStorage()),
     ).handle(HttpRequest(method="GET", path="/manuscripts/persisted-novel/chapters"))
     forbidden = HttpApplication(
-        _Authenticator(UserContext(UserId("reader-1"))),
+        _Authenticator(UserContext(UserId("reader-1"), frozenset({"ROLE_USER"}))),
         build_mysql_http_strategies(sessions, content_storage=InMemoryContentStorage()),
     ).handle(HttpRequest(method="GET", path="/manuscripts/persisted-novel/chapters"))
 

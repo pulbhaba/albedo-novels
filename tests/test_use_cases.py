@@ -155,14 +155,16 @@ def test_manuscript_listing_is_scoped_to_the_current_editor_and_includes_drafts(
 
     assert page.items == []
 
-    author_editor = UserContext(UserId("author-1"), frozenset({"ROLE_ADMIN"}))
+    author_editor = UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}))
     page = use_cases.list_manuscripts(author_editor, ListNovelsQuery(limit=1))
     assert page.total == 2
     assert len(page.items) == 1
     assert use_cases.get_manuscript(author_editor, _draft().id) == _draft()
 
     with pytest.raises(ForbiddenError):
-        use_cases.get_manuscript(UserContext(UserId("reader-1")), _draft().id)
+        use_cases.get_manuscript(UserContext(UserId("reader-1"), frozenset({"ROLE_USER"})), _draft().id)
+    with pytest.raises(NotFoundError):
+        use_cases.get_manuscript(editor, _draft().id)
 
 
 def test_update_draft_changes_owned_metadata_and_audit_fields() -> None:
@@ -177,7 +179,7 @@ def test_update_draft_changes_owned_metadata_and_audit_fields() -> None:
     )
 
     assert updated.title == "A Better Draft"
-    assert updated.isbn == "978-000000111"
+    assert updated.isbn == "978000000111"
     assert updated.status is NovelStatus.DRAFT
     assert updated.updated_at == "2026-08-21T00:00:00+00:00"
     assert updated.last_modified_user_id == owner.user_id
@@ -188,7 +190,14 @@ def test_update_draft_requires_owner_and_draft_status() -> None:
     use_cases, _, _ = _use_cases(InMemoryNovelRepository([_draft(), _published()]))
 
     with pytest.raises(ForbiddenError):
-        use_cases.update_draft(UserContext(UserId("reader-1")), NovelId("novel-draft"), UpdateNovelCommand(title="Nope"))
+        use_cases.update_draft(UserContext(UserId("reader-1"), frozenset({"ROLE_USER"})), NovelId("novel-draft"), UpdateNovelCommand(title="Nope"))
+    # Another editor's draft is indistinguishable from a missing one.
+    with pytest.raises(NotFoundError):
+        use_cases.update_draft(
+            UserContext(UserId("editor-2"), frozenset({"ROLE_EDITOR"})),
+            NovelId("novel-draft"),
+            UpdateNovelCommand(title="Nope"),
+        )
     with pytest.raises(ConflictError):
         use_cases.update_draft(
             UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"})),
@@ -201,17 +210,17 @@ def test_get_novel_allows_only_published_novels_with_published_chapters() -> Non
     repository = InMemoryNovelRepository([_draft(), _published()])
     use_cases, _, _ = _use_cases(repository)
 
-    assert use_cases.get_novel(UserContext(UserId("reader-1")), NovelId("novel-published")) == _published()
+    assert use_cases.get_novel(UserContext(UserId("reader-1"), frozenset({"ROLE_USER"})), NovelId("novel-published")) == _published()
     with pytest.raises(NotFoundError):
         use_cases.get_novel(
-            UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"})),
+            UserContext(UserId("author-1"), frozenset({"ROLE_USER", "ROLE_EDITOR"})),
             NovelId("novel-draft"),
         )
 
 
 def test_get_novel_rejects_unreadable_drafts_and_missing_novels() -> None:
     use_cases, _, _ = _use_cases(InMemoryNovelRepository([_draft()]))
-    reader = UserContext(UserId("reader-1"))
+    reader = UserContext(UserId("reader-1"), frozenset({"ROLE_USER"}))
 
     with pytest.raises(NotFoundError):
         use_cases.get_novel(reader, NovelId("novel-draft"))
@@ -222,7 +231,7 @@ def test_get_novel_rejects_unreadable_drafts_and_missing_novels() -> None:
 def test_add_favorite_persists_entry_for_a_readable_novel() -> None:
     repository = InMemoryNovelRepository([_published()])
     use_cases, _, library = _use_cases(repository)
-    reader = UserContext(UserId("reader-1"))
+    reader = UserContext(UserId("reader-1"), frozenset({"ROLE_USER"}))
 
     entry = use_cases.add_favorite(reader, NovelId("novel-published"))
 
@@ -237,15 +246,15 @@ def test_add_favorite_rejects_a_draft_the_reader_cannot_read() -> None:
     use_cases, _, library = _use_cases(InMemoryNovelRepository([_draft()]))
 
     with pytest.raises(NotFoundError):
-        use_cases.add_favorite(UserContext(UserId("reader-1")), NovelId("novel-draft"))
+        use_cases.add_favorite(UserContext(UserId("reader-1"), frozenset({"ROLE_USER"})), NovelId("novel-draft"))
 
     assert library.list_by_user(UserId("reader-1")) == []
 
 
 def test_remove_favorite_is_idempotent_and_private_to_the_current_user() -> None:
     use_cases, _, library = _use_cases()
-    reader = UserContext(UserId("reader-1"))
-    other_reader = UserContext(UserId("reader-2"))
+    reader = UserContext(UserId("reader-1"), frozenset({"ROLE_USER"}))
+    other_reader = UserContext(UserId("reader-2"), frozenset({"ROLE_USER"}))
     library.save(LibraryEntry(reader.user_id, NovelId("novel-published"), "2026-08-21T00:00:00+00:00"))
     library.save(LibraryEntry(other_reader.user_id, NovelId("novel-published"), "2026-08-21T00:00:00+00:00"))
 
@@ -260,7 +269,7 @@ def test_list_library_is_private_and_omits_missing_or_unreadable_novels() -> Non
     private_draft = _draft()
     repository = InMemoryNovelRepository([_published(), private_draft])
     library = InMemoryLibraryRepository()
-    reader = UserContext(UserId("reader-1"))
+    reader = UserContext(UserId("reader-1"), frozenset({"ROLE_USER"}))
     use_cases, _, _ = _use_cases(repository, library)
     library.save(LibraryEntry(reader.user_id, NovelId("novel-published"), "2026-08-20T00:00:00+00:00"))
     library.save(LibraryEntry(reader.user_id, private_draft.id, "2026-08-21T00:00:00+00:00"))
@@ -272,3 +281,64 @@ def test_list_library_is_private_and_omits_missing_or_unreadable_novels() -> Non
     assert [(item.novel.id, item.favorited_at) for item in items] == [
         (NovelId("novel-published"), "2026-08-20T00:00:00+00:00")
     ]
+
+
+ADMIN_ONLY = UserContext(UserId("author-1"), frozenset({"ROLE_ADMIN"}))
+EDITOR_ONLY = UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}))
+USER_ONLY = UserContext(UserId("author-1"), frozenset({"ROLE_USER"}))
+
+
+def _reader_calls(use_cases: NovelUseCases, user: UserContext) -> list:
+    return [
+        lambda: use_cases.list_novels(user, ListNovelsQuery()),
+        lambda: use_cases.get_novel(user, NovelId("novel-published")),
+        lambda: use_cases.add_favorite(user, NovelId("novel-published")),
+        lambda: use_cases.remove_favorite(user, NovelId("novel-published")),
+        lambda: use_cases.list_library(user),
+    ]
+
+
+def _manuscript_calls(use_cases: NovelUseCases, user: UserContext) -> list:
+    return [
+        lambda: use_cases.list_manuscripts(user, ListNovelsQuery()),
+        lambda: use_cases.create_novel(user, CreateNovelCommand("Title", user.user_id)),
+        lambda: use_cases.get_manuscript(user, NovelId("novel-draft")),
+        lambda: use_cases.update_draft(user, NovelId("novel-draft"), UpdateNovelCommand(title="New")),
+    ]
+
+
+@pytest.mark.parametrize("user", [ADMIN_ONLY, EDITOR_ONLY], ids=["admin-only", "editor-only"])
+def test_reader_use_cases_require_the_user_role(user: UserContext) -> None:
+    use_cases, _, _ = _use_cases(InMemoryNovelRepository([_draft(), _published()]))
+
+    for call in _reader_calls(use_cases, user):
+        with pytest.raises(ForbiddenError):
+            call()
+
+
+@pytest.mark.parametrize("user", [ADMIN_ONLY, USER_ONLY], ids=["admin-only", "user-only"])
+def test_manuscript_use_cases_require_the_editor_role_even_for_the_author(user: UserContext) -> None:
+    use_cases, _, _ = _use_cases(InMemoryNovelRepository([_draft(), _published()]))
+
+    for call in _manuscript_calls(use_cases, user):
+        with pytest.raises(ForbiddenError):
+            call()
+
+
+def test_each_role_grants_only_its_own_side() -> None:
+    use_cases, _, _ = _use_cases(InMemoryNovelRepository([_draft(), _published()]))
+
+    for call in _reader_calls(use_cases, USER_ONLY):
+        call()
+    for call in _manuscript_calls(use_cases, EDITOR_ONLY):
+        call()
+
+
+def test_create_and_update_store_the_normalized_isbn() -> None:
+    use_cases, novels, _ = _use_cases(InMemoryNovelRepository([_draft()]))
+
+    created = use_cases.create_novel(EDITOR_ONLY, CreateNovelCommand("Title", EDITOR_ONLY.user_id, isbn=" 0-306-40615-x"))
+    updated = use_cases.update_draft(EDITOR_ONLY, NovelId("novel-draft"), UpdateNovelCommand(isbn="978-0-306-40615-7", update_isbn=True))
+
+    assert created.isbn == "030640615X"
+    assert updated.isbn == "9780306406157"

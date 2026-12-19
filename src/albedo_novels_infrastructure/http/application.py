@@ -26,8 +26,10 @@ class HttpRequest:
 
 @dataclass(frozen=True)
 class HttpResponse:
+    """A framework-neutral response; ``body`` is ``None`` when there is no content."""
+
     status_code: int
-    body: dict[str, Any]
+    body: dict[str, Any] | None
     headers: Mapping[str, str] = field(default_factory=dict)
 
 
@@ -51,9 +53,13 @@ class HttpApplication:
         self._strategies = strategies
 
     def handle(self, request: HttpRequest) -> HttpResponse:
+        if request.method.upper() == "OPTIONS":
+            # CORS preflight and plain OPTIONS requests are answered without a
+            # body; allowed-origin headers are added by each adapter.
+            return HttpResponse(204, None)
         matched = _match_route(request.method, request.path)
         if matched is None:
-            return self._planned_response(request)
+            return unmatched_route_response(request.method, request.path)
         route, extracted_params = matched
         path_params = {**extracted_params, **request.path_params}
 
@@ -70,20 +76,41 @@ class HttpApplication:
 
         strategy = self._strategies.get(route.handler)
         if strategy is None:
-            return self._planned_response(request)
+            return self._not_configured_response(request)
         return strategy.handle(request, user, path_params)
 
     @staticmethod
-    def _planned_response(request: HttpRequest) -> HttpResponse:
+    def _not_configured_response(request: HttpRequest) -> HttpResponse:
+        """A declared route whose strategy this composition does not provide."""
         return HttpResponse(
             501,
             {
                 "error": "not_implemented",
-                "message": "Route is planned but not implemented yet.",
+                "message": "Route is not configured in this deployment.",
                 "method": request.method,
                 "path": request.path,
             },
         )
+
+
+def unmatched_route_response(method: str, path: str) -> HttpResponse:
+    """Return 405 when the path exists for other methods, otherwise 404."""
+    allowed = _allowed_methods(path)
+    if allowed:
+        return HttpResponse(
+            405,
+            {
+                "error": "method_not_allowed",
+                "message": f"Method {method.upper()} is not allowed for this route.",
+            },
+            {"Allow": ", ".join(allowed)},
+        )
+    return HttpResponse(404, {"error": "not_found", "message": "Route was not found."})
+
+
+def _allowed_methods(path: str) -> list[str]:
+    methods = [route.method for route in ROUTES if _path_matches(route.path, path)]
+    return sorted(set(methods))
 
 
 def _find_route(method: str, path: str) -> Route | None:

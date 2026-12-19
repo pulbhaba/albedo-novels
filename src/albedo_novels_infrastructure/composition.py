@@ -8,17 +8,12 @@ from uuid import uuid4
 
 from albedo_novels_core.application import ChapterContentUseCases, ChapterMetadataUseCases, NovelUseCases
 from albedo_novels_core.application.ports import ContentStoragePort
-from albedo_novels_core.domain.models import Chapter, ChapterId, ChapterStatus, NovelId
 from albedo_novels_infrastructure.aws.s3_content_storage import S3ContentStorage
 from albedo_novels_infrastructure.http.application import RequestStrategy
 from albedo_novels_infrastructure.http.strategies import build_strategies
 from albedo_novels_infrastructure.persistence.file_content_storage import FileContentStorage
-from albedo_novels_infrastructure.persistence.in_memory import (
-    InMemoryChapterRepository,
-    InMemoryContentStorage,
-    InMemoryLibraryRepository,
-)
-from albedo_novels_infrastructure.persistence.seeded_novel_dao import dao_test
+from albedo_novels_infrastructure.persistence.in_memory import InMemoryLibraryRepository
+from albedo_novels_infrastructure.persistence.seeded_novel_dao import dao_test, seeded_chapters, seeded_content
 from albedo_novels_infrastructure.persistence.sqlalchemy import (
     SessionFactory,
     SqlAlchemyChapterRepository,
@@ -28,12 +23,9 @@ from albedo_novels_infrastructure.persistence.sqlalchemy import (
 
 
 _LOCAL_LIBRARY = InMemoryLibraryRepository()
-_LOCAL_CONTENT = InMemoryContentStorage()
+_LOCAL_CONTENT = seeded_content()
 _LOCAL_NOVELS = dao_test()
-_LOCAL_CHAPTERS = InMemoryChapterRepository(
-    Chapter(NovelId(f"novel-00{index}"), ChapterId("chapter-1"), "Chapter 1", 1, ChapterStatus.PUBLISHED)
-    for index in range(1, 4)
-)
+_LOCAL_CHAPTERS = seeded_chapters()
 DEFAULT_NOVELS_DB_URL = "mysql+mysqlconnector://root:test_pass@localhost:3306/novels"
 
 

@@ -10,6 +10,7 @@ from albedo_novels_core.domain.models import (
     Novel,
     NovelId,
     NovelStatus,
+    UserContext,
     UserId,
 )
 from albedo_novels_infrastructure.persistence.in_memory import (
@@ -45,6 +46,9 @@ def _chapter(novel_id: str, status: ChapterStatus = ChapterStatus.PUBLISHED) -> 
     return Chapter(NovelId(novel_id), ChapterId(f"{novel_id}-chapter"), "Opening", 1, status)
 
 
+READER = UserContext(UserId("reader-1"), frozenset({"ROLE_USER"}))
+
+
 def _use_cases() -> NovelUseCases:
     novels = InMemoryNovelRepository([
         _novel("novel-popular"),
@@ -75,7 +79,7 @@ def _use_cases() -> NovelUseCases:
 
 
 def test_public_listing_excludes_hidden_books_and_orders_by_popularity() -> None:
-    page = _use_cases().list_novels(ListNovelsQuery(limit=10, offset=0))
+    page = _use_cases().list_novels(READER, ListNovelsQuery(limit=10, offset=0))
 
     assert page.total == 3
     assert [novel.id for novel in page.items] == ["novel-popular", "novel-b", "novel-a"]
@@ -85,7 +89,7 @@ def test_public_listing_excludes_hidden_books_and_orders_by_popularity() -> None
 def test_public_listing_paginates_after_visibility_and_popularity_filtering() -> None:
     use_cases = _use_cases()
 
-    page = use_cases.list_novels(ListNovelsQuery(limit=1, offset=2))
+    page = use_cases.list_novels(READER, ListNovelsQuery(limit=1, offset=2))
 
     assert page.total == 3
     assert page.limit == 1
@@ -96,8 +100,8 @@ def test_public_listing_paginates_after_visibility_and_popularity_filtering() ->
 def test_public_listing_uses_default_limit_and_clamps_bounds() -> None:
     use_cases = _use_cases()
 
-    default_page = use_cases.list_novels(ListNovelsQuery(limit=0, offset=-3))
-    clamped_page = use_cases.list_novels(ListNovelsQuery(limit=10_000, offset=0))
+    default_page = use_cases.list_novels(READER, ListNovelsQuery(limit=0, offset=-3))
+    clamped_page = use_cases.list_novels(READER, ListNovelsQuery(limit=10_000, offset=0))
 
     assert default_page.limit == 20
     assert default_page.offset == 0

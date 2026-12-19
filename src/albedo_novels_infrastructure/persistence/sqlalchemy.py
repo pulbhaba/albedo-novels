@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 from sqlalchemy import CheckConstraint, ForeignKey, Index, String, UniqueConstraint, create_engine, delete, func, inspect, select
 from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
-from albedo_novels_core.domain.models import Chapter, ChapterId, ChapterStatus, LibraryEntry, Novel, NovelId, NovelStatus, UserId
+from albedo_novels_core.application.use_cases import DuplicateIsbnError
+from albedo_novels_core.domain.models import Chapter, ChapterId, ChapterStatus, LibraryEntry, Novel, NovelId, NovelStatus, UserId, normalize_isbn
 
 
 class Base(DeclarativeBase):
@@ -98,14 +101,32 @@ class SqlAlchemyNovelRepository:
         self._session_factory = session_factory
 
     def save(self, novel: Novel) -> Novel:
+        novel = replace(novel, isbn=normalize_isbn(novel.isbn))
         with self._session_factory() as session:
+            if self._isbn_taken(session, novel):
+                raise DuplicateIsbnError(novel.isbn)
             row = session.get(NovelRow, str(novel.id))
             if row is None:
                 row = NovelRow(id=str(novel.id))
                 session.add(row)
             _copy_novel_to_row(novel, row)
-            session.commit()
+            try:
+                session.commit()
+            except IntegrityError as error:
+                # A concurrent writer can take the ISBN between the check and
+                # the commit. Any other constraint failure is a real error.
+                session.rollback()
+                if self._isbn_taken(session, novel):
+                    raise DuplicateIsbnError(novel.isbn) from error
+                raise
         return novel
+
+    @staticmethod
+    def _isbn_taken(session: Session, novel: Novel) -> bool:
+        if novel.isbn is None:
+            return False
+        statement = select(NovelRow.id).where(NovelRow.isbn == novel.isbn, NovelRow.id != str(novel.id)).limit(1)
+        return session.scalar(statement) is not None
 
     def get(self, novel_id: NovelId) -> Novel | None:
         with self._session_factory() as session:
@@ -138,10 +159,12 @@ class SqlAlchemyLibraryRepository:
         self._session_factory = session_factory
 
     def save(self, entry: LibraryEntry) -> LibraryEntry:
+        """Add a favorite; repeating it keeps and returns the original entry."""
         with self._session_factory() as session:
             row = session.get(LibraryEntryRow, (str(entry.user_id), str(entry.novel_id)))
-            if row is None:
-                session.add(LibraryEntryRow(user_id=str(entry.user_id), novel_id=str(entry.novel_id), created_at=entry.created_at))
+            if row is not None:
+                return LibraryEntry(UserId(row.user_id), NovelId(row.novel_id), row.created_at)
+            session.add(LibraryEntryRow(user_id=str(entry.user_id), novel_id=str(entry.novel_id), created_at=entry.created_at))
             session.commit()
         return entry
 

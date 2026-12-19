@@ -33,13 +33,34 @@ def test_application_dispatches_to_strategy_selected_by_route_handler() -> None:
     assert strategy.calls == [("/novels/novel-123", {"novel_id": "novel-123"})]
 
 
-def test_application_keeps_unregistered_routes_planned() -> None:
+def test_application_reports_a_declared_route_without_a_strategy_as_not_implemented() -> None:
     application = HttpApplication(_Authenticator(), {})
 
     response = application.handle(HttpRequest("GET", "/novels/novel-123"))
 
     assert response.status_code == 501
     assert response.body["error"] == "not_implemented"
+
+
+def test_application_returns_404_for_unknown_paths() -> None:
+    application = HttpApplication(_Authenticator(), {})
+
+    response = application.handle(HttpRequest("GET", "/unknown/path"))
+
+    assert response == HttpResponse(404, {"error": "not_found", "message": "Route was not found."})
+
+
+def test_application_returns_405_with_allowed_methods_for_known_paths() -> None:
+    application = HttpApplication(_Authenticator(), {})
+
+    response = application.handle(HttpRequest("DELETE", "/manuscripts/novel-123"))
+
+    assert response.status_code == 405
+    assert response.body == {
+        "error": "method_not_allowed",
+        "message": "Method DELETE is not allowed for this route.",
+    }
+    assert response.headers == {"Allow": "GET, PATCH"}
 
 
 def test_route_matching_extracts_named_parameter_from_suffixed_path() -> None:
