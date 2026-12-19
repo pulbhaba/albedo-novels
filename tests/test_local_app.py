@@ -27,7 +27,26 @@ from albedo_novels_infrastructure.persistence.in_memory import (
 )
 from albedo_novels_infrastructure.persistence.seeded_novel_dao import dao_test, seeded_chapters, seeded_content
 
+from albedo_novels_core.domain.metadata import DEFAULT_GENRES
+from albedo_novels_infrastructure.persistence.in_memory import InMemoryNovelRepository
+
+from catalog_fixtures import (
+    CATALOG_CASES,
+    INVALID_CATALOG_QUERIES,
+    catalog_chapters,
+    catalog_favorites,
+    catalog_ids,
+    catalog_novels,
+)
 from albedo_novels_local import app as local_app
+
+
+READER_NOVEL_FIELDS = {
+    "id", "title", "authorId", "authorName", "isbn", "status", "createdAt", "updatedAt",
+    "synopsis", "coverUrl", "genres", "tags", "completionStatus",
+    "publishedChapterCount", "latestChapterPublishedAt", "favoriteCount",
+}
+MANUSCRIPT_NOVEL_FIELDS = READER_NOVEL_FIELDS | {"chapterCount", "draftChapterCount"}
 
 
 @pytest.fixture(autouse=True)
@@ -165,18 +184,11 @@ def test_get_novels_returns_paginated_list_when_authenticated() -> None:
     assert body["total"] == 3
     assert body["limit"] == 2
     assert body["offset"] == 0
-    assert [item["id"] for item in body["items"]] == ["novel-001", "novel-002"]
+    # Default order: most recent published chapter first.
+    assert [item["id"] for item in body["items"]] == ["novel-003", "novel-002"]
     sample = body["items"][0]
-    assert set(sample.keys()) == {
-        "id",
-        "title",
-        "authorId",
-        "isbn",
-        "status",
-        "createdAt",
-        "updatedAt",
-    }
-    assert sample["authorId"] == "user-1"
+    assert set(sample.keys()) == READER_NOVEL_FIELDS
+    assert sample["authorId"] == "user-3"
 
 
 def test_get_novels_uses_default_limit_when_query_missing() -> None:
@@ -202,8 +214,12 @@ def test_get_novels_rejects_negative_offset() -> None:
             params={"offset": -1},
         )
 
-    assert response.status_code == 200
-    assert response.json()["offset"] == 0
+    assert response.status_code == 400
+    assert response.json() == {
+        "error": "validation_error",
+        "message": "offset must be an integer 0 or greater.",
+        "field": "offset",
+    }
 
 
 def test_create_novel_returns_owned_draft() -> None:
@@ -241,8 +257,12 @@ def test_local_app_loads_and_writes_novels_using_configured_database(
         try:
             assert set(inspect(engine).get_table_names()) == {
                 "chapters",
+                "genres",
                 "library_entries",
+                "novel_genres",
+                "novel_tags",
                 "novels",
+                "schema_migrations",
             }
         finally:
             engine.dispose()
@@ -315,7 +335,7 @@ def test_update_draft_returns_updated_owned_draft() -> None:
     assert response.json()["status"] == "draft"
 
 
-def test_update_draft_rejects_non_owner_published_and_invalid_requests() -> None:
+def test_update_manuscript_rejects_non_owner_and_invalid_requests() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
         return_value=UserContext(UserId("other-user"), frozenset({"ROLE_EDITOR"})),
@@ -329,10 +349,11 @@ def test_update_draft_rejects_non_owner_published_and_invalid_requests() -> None
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
         return_value=UserContext(UserId("user-1"), frozenset({"ROLE_EDITOR"})),
     ):
-        conflict = _request("PATCH", "/manuscripts/novel-001", headers=_build_event_headers(), body={"title": "Nope"})
+        published = _request("PATCH", "/manuscripts/novel-001", headers=_build_event_headers(), body={"title": "Renamed"})
         invalid = _request("PATCH", "/manuscripts/novel-004", headers=_build_event_headers(), body={})
-    assert conflict.status_code == 409
-    assert conflict.json()["error"] == "conflict"
+    # Published manuscripts stay editable.
+    assert published.status_code == 200
+    assert published.json()["status"] == "published"
     assert invalid.status_code == 400
     assert invalid.json()["error"] == "validation_error"
 
@@ -540,10 +561,19 @@ def test_list_library_returns_only_current_users_readable_favorites(
         "id": "novel-001",
         "title": "The Glass Compass",
         "authorId": "user-1",
+        "authorName": "user-1",
         "isbn": "978000000001",
         "status": "published",
         "createdAt": "2026-01-04T09:30:00+00:00",
         "updatedAt": "2026-01-12T12:15:00+00:00",
+        "synopsis": "",
+        "coverUrl": None,
+        "genres": [],
+        "tags": [],
+        "completionStatus": "ongoing",
+        "publishedChapterCount": 1,
+        "latestChapterPublishedAt": "2026-01-12T12:15:00+00:00",
+        "favoriteCount": 1,
     }
     assert body["items"][0]["favoritedAt"].startswith("2026-08-21T")
 
@@ -831,3 +861,223 @@ def test_hyphenated_isbn_duplicate_is_detected_after_normalization() -> None:
 
     assert response.status_code == 409
     assert response.json()["error"] == "conflict"
+
+
+def _send(
+    method: str,
+    path: str,
+    *,
+    roles: set[str] | None = None,
+    body: Mapping[str, object] | None = None,
+    params: Mapping[str, object] | None = None,
+    user_id: str = "user-1",
+    claims: Mapping[str, object] | None = None,
+) -> tuple[int, Any]:
+    user = UserContext(UserId(user_id), frozenset(roles or {"ROLE_USER"}), dict(claims or {}))
+    with patch("albedo_novels_infrastructure.auth.JwtVerifier.verify", return_value=user):
+        response = _request(method, path, headers=_build_event_headers(), params=params, body=body)
+    return response.status_code, response.json() if response._body else None
+
+
+def _send_anonymous(method: str, path: str) -> tuple[int, Any]:
+    response = _request(method, path)
+    return response.status_code, response.json()
+
+
+# Novel metadata, derived figures, and the catalog. The same scenarios run
+# against the Lambda adapter in tests/test_health_handler.py.
+
+@pytest.fixture
+def catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_NOVELS", InMemoryNovelRepository(catalog_novels()))
+    monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_CHAPTERS", InMemoryChapterRepository(catalog_chapters()))
+    monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_LIBRARY", InMemoryLibraryRepository(catalog_favorites()))
+
+
+EDITOR_ROLES = {"ROLE_EDITOR"}
+FULL_METADATA = {
+    "title": "Dragon Ledger",
+    "isbn": "978-0-306-40615-7",
+    "synopsis": "  A ledger of dragons.  ",
+    "coverUrl": "https://covers.example/dragon.png",
+    "genres": ["fantasy", "adventure"],
+    "tags": [" Slow Burn ", "dragons", "DRAGONS"],
+    "completionStatus": "completed",
+}
+INVALID_CREATE_BODIES = [
+    ({"title": ""}, "title"),
+    ({"title": "x" * 256}, "title"),
+    ({"title": "T", "isbn": "1" * 33}, "isbn"),
+    ({"title": "T", "synopsis": "x" * 5001}, "synopsis"),
+    ({"title": "T", "synopsis": 5}, "synopsis"),
+    ({"title": "T", "coverUrl": "ftp://covers.example/a.png"}, "coverUrl"),
+    ({"title": "T", "coverUrl": "https://covers.example/" + "a" * 500}, "coverUrl"),
+    ({"title": "T", "genres": ["fantasy", "drama", "horror", "romance"]}, "genres"),
+    ({"title": "T", "genres": ["space-opera"]}, "genres"),
+    ({"title": "T", "genres": "fantasy"}, "genres"),
+    ({"title": "T", "tags": ["x" * 31]}, "tags"),
+    ({"title": "T", "tags": [f"tag-{index}" for index in range(11)]}, "tags"),
+    ({"title": "T", "tags": [" "]}, "tags"),
+    ({"title": "T", "completionStatus": "finished"}, "completionStatus"),
+]
+INVALID_PATCH_BODIES = [
+    ({}, "body"),
+    ({"status": "published"}, "status"),
+    ({"status": "draft", "title": "Renamed"}, "status"),
+    ({"title": None}, "title"),
+    ({"completionStatus": None}, "completionStatus"),
+    ({"genres": ["space-opera"]}, "genres"),
+    ({"tags": "a, b"}, "tags"),
+    ({"coverUrl": "not a url"}, "coverUrl"),
+]
+
+
+def test_genres_route_lists_allowed_genres_for_any_signed_in_user() -> None:
+    status, body = _send("GET", "/genres", roles={"ROLE_ADMIN"})
+
+    assert status == 200
+    assert body["items"][0] == {"slug": "fantasy", "name": "Fantasy"}
+    assert [item["slug"] for item in body["items"]] == [genre.slug for genre in DEFAULT_GENRES]
+
+
+def test_genres_route_requires_authentication() -> None:
+    status, body = _send_anonymous("GET", "/genres")
+
+    assert status == 401
+    assert body["error"] == "unauthorized"
+
+
+def test_create_manuscript_accepts_metadata_and_uses_the_pen_name_claim() -> None:
+    status, body = _send("POST", "/manuscripts", roles=EDITOR_ROLES, body=FULL_METADATA, claims={"name": "Ash Vale"})
+
+    assert status == 201
+    assert set(body) == MANUSCRIPT_NOVEL_FIELDS
+    assert {key: body[key] for key in MANUSCRIPT_NOVEL_FIELDS - {"id", "createdAt", "updatedAt"}} == {
+        "title": "Dragon Ledger",
+        "authorId": "user-1",
+        "authorName": "Ash Vale",
+        "isbn": "9780306406157",
+        "status": "draft",
+        "synopsis": "A ledger of dragons.",
+        "coverUrl": "https://covers.example/dragon.png",
+        "genres": ["fantasy", "adventure"],
+        "tags": ["slow burn", "dragons"],
+        "completionStatus": "completed",
+        "publishedChapterCount": 0,
+        "latestChapterPublishedAt": None,
+        "favoriteCount": 0,
+        "chapterCount": 0,
+        "draftChapterCount": 0,
+    }
+
+
+def test_create_manuscript_defaults_metadata_and_falls_back_to_the_subject() -> None:
+    status, body = _send("POST", "/manuscripts", roles=EDITOR_ROLES, body={"title": "Plain"}, user_id="writer-9")
+
+    assert status == 201
+    assert (body["authorName"], body["synopsis"], body["coverUrl"]) == ("writer-9", "", None)
+    assert (body["genres"], body["tags"], body["completionStatus"]) == ([], [], "ongoing")
+
+
+@pytest.mark.parametrize(("body", "field"), INVALID_CREATE_BODIES)
+def test_create_manuscript_rejects_invalid_metadata(body: dict[str, object], field: str) -> None:
+    status, response = _send("POST", "/manuscripts", roles=EDITOR_ROLES, body=body)
+
+    assert status == 400
+    assert response["error"] == "validation_error"
+    assert response["field"] == field
+
+
+@pytest.mark.parametrize(("body", "field"), INVALID_PATCH_BODIES)
+def test_update_manuscript_rejects_invalid_changes(body: dict[str, object], field: str) -> None:
+    status, response = _send("PATCH", "/manuscripts/novel-001", roles=EDITOR_ROLES, body=body)
+
+    assert status == 400
+    assert response["error"] == "validation_error"
+    assert response["field"] == field
+
+
+def test_update_after_publication_changes_metadata_and_refreshes_the_author_name() -> None:
+    status, updated = _send(
+        "PATCH",
+        "/manuscripts/novel-001",
+        roles=EDITOR_ROLES,
+        body={
+            "synopsis": "Rewritten.",
+            "coverUrl": "https://covers.example/compass.png",
+            "genres": ["mystery"],
+            "tags": ["Clues"],
+            "completionStatus": "hiatus",
+        },
+        claims={"name": "Pen Name"},
+    )
+    _, public = _send("GET", "/novels/novel-001")
+    _, cleared = _send("PATCH", "/manuscripts/novel-001", roles=EDITOR_ROLES, body={"coverUrl": None, "tags": []})
+
+    assert status == 200
+    assert set(updated) == MANUSCRIPT_NOVEL_FIELDS
+    assert (updated["status"], updated["title"], updated["authorName"]) == ("published", "The Glass Compass", "Pen Name")
+    assert (updated["genres"], updated["tags"], updated["completionStatus"]) == (["mystery"], ["clues"], "hiatus")
+    assert (updated["chapterCount"], updated["publishedChapterCount"], updated["draftChapterCount"]) == (1, 1, 0)
+    assert set(public) == READER_NOVEL_FIELDS
+    assert (public["synopsis"], public["authorName"], public["coverUrl"]) == (
+        "Rewritten.", "Pen Name", "https://covers.example/compass.png",
+    )
+    assert (cleared["coverUrl"], cleared["tags"], cleared["genres"]) == (None, [], ["mystery"])
+    # The token carried no name this time, so the subject is the name again.
+    assert cleared["authorName"] == "user-1"
+
+
+def test_publishing_a_chapter_derives_counts_and_bumps_the_novel_update_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    times = iter(f"2026-09-01T00:00:{second:02d}+00:00" for second in range(1, 60))
+    monkeypatch.setattr("albedo_novels_infrastructure.composition.SystemClock.utcnow_iso", lambda self: next(times))
+    _, first = _send("POST", "/manuscripts/novel-004/chapters", roles=EDITOR_ROLES, body={"title": "One"})
+    _send("POST", "/manuscripts/novel-004/chapters", roles=EDITOR_ROLES, body={"title": "Two"})
+    _send("PUT", f"/manuscripts/novel-004/chapters/{first['chapterId']}", roles=EDITOR_ROLES, body={"body": "Text"})
+    _, before = _send("GET", "/manuscripts/novel-004", roles=EDITOR_ROLES)
+    _send("POST", f"/manuscripts/novel-004/chapters/{first['chapterId']}/publish", roles=EDITOR_ROLES)
+    _, after = _send("GET", "/manuscripts/novel-004", roles=EDITOR_ROLES)
+    _send("PUT", "/library/novel-004/favorite", user_id="reader-1")
+    _, public = _send("GET", "/novels/novel-004")
+    _, listed = _send("GET", "/manuscripts", roles=EDITOR_ROLES)
+
+    assert (before["chapterCount"], before["draftChapterCount"], before["publishedChapterCount"]) == (2, 2, 0)
+    assert before["latestChapterPublishedAt"] is None
+    assert after["status"] == "published"
+    assert (after["chapterCount"], after["draftChapterCount"], after["publishedChapterCount"]) == (2, 1, 1)
+    assert after["updatedAt"] > before["updatedAt"]
+    assert after["latestChapterPublishedAt"] == after["updatedAt"]
+    assert set(public) == READER_NOVEL_FIELDS
+    assert (public["publishedChapterCount"], public["favoriteCount"]) == (1, 1)
+    assert public["latestChapterPublishedAt"] == after["latestChapterPublishedAt"]
+    assert all(set(item) == MANUSCRIPT_NOVEL_FIELDS for item in listed["items"])
+
+
+@pytest.mark.parametrize(("params", "expected", "total"), CATALOG_CASES)
+def test_catalog_searches_filters_sorts_and_pages(catalog: None, params: dict[str, str], expected: list[str], total: int) -> None:
+    status, body = _send("GET", "/novels", params=params)
+
+    assert status == 200
+    assert catalog_ids(body) == expected
+    assert body["total"] == total
+    assert body["limit"] == int(params.get("limit", "20"))
+    assert body["offset"] == int(params.get("offset", "0"))
+
+
+@pytest.mark.parametrize(("params", "field"), INVALID_CATALOG_QUERIES)
+def test_catalog_rejects_invalid_parameters(catalog: None, params: dict[str, str], field: str) -> None:
+    status, body = _send("GET", "/novels", params=params)
+
+    assert status == 400
+    assert body["error"] == "validation_error"
+    assert body["field"] == field
+
+
+def test_catalog_items_carry_metadata_and_reader_figures(catalog: None) -> None:
+    _, body = _send("GET", "/novels", params={"q": "dragon"})
+
+    item = body["items"][0]
+    assert set(item) == READER_NOVEL_FIELDS
+    assert (item["authorName"], item["genres"], item["tags"]) == ("Ash Vale", ["fantasy", "adventure"], ["dragons", "slow burn"])
+    assert (item["publishedChapterCount"], item["favoriteCount"]) == (2, 3)
+    assert item["latestChapterPublishedAt"] == "2026-05-01T00:00:00+00:00"

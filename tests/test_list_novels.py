@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from albedo_novels_core.application import ListNovelsQuery, NovelUseCases
+from albedo_novels_core.domain.catalog import CatalogSort
 from albedo_novels_core.domain.models import (
     Chapter,
     ChapterId,
@@ -79,22 +80,23 @@ def _use_cases() -> NovelUseCases:
 
 
 def test_public_listing_excludes_hidden_books_and_orders_by_popularity() -> None:
-    page = _use_cases().list_novels(READER, ListNovelsQuery(limit=10, offset=0))
+    page = _use_cases().list_novels(READER, ListNovelsQuery(limit=10, offset=0, sort=CatalogSort.POPULAR))
 
     assert page.total == 3
-    assert [novel.id for novel in page.items] == ["novel-popular", "novel-b", "novel-a"]
-    assert page.items[0].status is NovelStatus.PUBLISHED
+    assert [item.novel.id for item in page.items] == ["novel-popular", "novel-b", "novel-a"]
+    assert page.items[0].novel.status is NovelStatus.PUBLISHED
+    assert [item.stats.favorite_count for item in page.items] == [2, 1, 0]
 
 
 def test_public_listing_paginates_after_visibility_and_popularity_filtering() -> None:
     use_cases = _use_cases()
 
-    page = use_cases.list_novels(READER, ListNovelsQuery(limit=1, offset=2))
+    page = use_cases.list_novels(READER, ListNovelsQuery(limit=1, offset=2, sort=CatalogSort.POPULAR))
 
     assert page.total == 3
     assert page.limit == 1
     assert page.offset == 2
-    assert [novel.id for novel in page.items] == ["novel-a"]
+    assert [item.novel.id for item in page.items] == ["novel-a"]
 
 
 def test_public_listing_uses_default_limit_and_clamps_bounds() -> None:

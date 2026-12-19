@@ -79,10 +79,19 @@ def test_lambda_maps_api_gateway_v1_event_to_paginated_json_response() -> None:
                 "id": "novel-002",
                 "title": "A Map for Forgetting",
                 "authorId": "user-2",
+                "authorName": "user-2",
                 "isbn": "978000000002",
                 "status": "published",
                 "createdAt": "2026-02-18T18:05:00+00:00",
                 "updatedAt": "2026-02-22T08:42:00+00:00",
+                "synopsis": "",
+                "coverUrl": None,
+                "genres": [],
+                "tags": [],
+                "completionStatus": "ongoing",
+                "publishedChapterCount": 1,
+                "latestChapterPublishedAt": "2026-02-22T08:42:00+00:00",
+                "favoriteCount": 0,
             }
         ],
         "total": 3,
@@ -148,7 +157,7 @@ def test_lambda_does_not_allow_unconfigured_cors_preflight(monkeypatch: pytest.M
     assert "Access-Control-Allow-Origin" not in response["headers"]
 
 
-def test_lambda_maps_invalid_pagination_to_safe_defaults() -> None:
+def test_lambda_rejects_invalid_catalog_pagination() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
         return_value=UserContext(UserId("viewer-1"), frozenset({"ROLE_USER"})),
@@ -163,10 +172,12 @@ def test_lambda_maps_invalid_pagination_to_safe_defaults() -> None:
             None,
         )
 
-    assert response["statusCode"] == 200
-    body = json.loads(response["body"])
-    assert body["limit"] == 20
-    assert body["offset"] == 0
+    assert response["statusCode"] == 400
+    assert json.loads(response["body"]) == {
+        "error": "validation_error",
+        "message": "limit must be an integer between 1 and 100.",
+        "field": "limit",
+    }
 
 
 def test_lambda_maps_invalid_bearer_token_to_unauthorized_response() -> None:

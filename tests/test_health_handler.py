@@ -23,7 +23,26 @@ from albedo_novels_infrastructure.persistence.in_memory import (
 )
 from albedo_novels_infrastructure.persistence.seeded_novel_dao import dao_test, seeded_chapters, seeded_content
 
+from albedo_novels_core.domain.metadata import DEFAULT_GENRES
+from albedo_novels_infrastructure.persistence.in_memory import InMemoryNovelRepository
+
+from catalog_fixtures import (
+    CATALOG_CASES,
+    INVALID_CATALOG_QUERIES,
+    catalog_chapters,
+    catalog_favorites,
+    catalog_ids,
+    catalog_novels,
+)
 from albedo_novels_lambda.handler import lambda_handler
+
+
+READER_NOVEL_FIELDS = {
+    "id", "title", "authorId", "authorName", "isbn", "status", "createdAt", "updatedAt",
+    "synopsis", "coverUrl", "genres", "tags", "completionStatus",
+    "publishedChapterCount", "latestChapterPublishedAt", "favoriteCount",
+}
+MANUSCRIPT_NOVEL_FIELDS = READER_NOVEL_FIELDS | {"chapterCount", "draftChapterCount"}
 
 
 @pytest.fixture(autouse=True)
@@ -159,18 +178,11 @@ def test_get_novels_returns_paginated_list_when_authenticated() -> None:
     assert body["total"] == 3
     assert body["limit"] == 2
     assert body["offset"] == 0
-    assert [item["id"] for item in body["items"]] == ["novel-001", "novel-002"]
+    # Default order: most recent published chapter first.
+    assert [item["id"] for item in body["items"]] == ["novel-003", "novel-002"]
     sample = body["items"][0]
-    assert set(sample.keys()) == {
-        "id",
-        "title",
-        "authorId",
-        "isbn",
-        "status",
-        "createdAt",
-        "updatedAt",
-    }
-    assert sample["authorId"] == "user-1"
+    assert set(sample.keys()) == READER_NOVEL_FIELDS
+    assert sample["authorId"] == "user-3"
 
 
 def test_get_novels_returns_401_when_bearer_missing() -> None:
@@ -245,7 +257,7 @@ def test_update_draft_returns_updated_owned_draft() -> None:
     assert body["status"] == "draft"
 
 
-def test_update_draft_rejects_published_novel() -> None:
+def test_update_manuscript_is_allowed_after_publication() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
         return_value=UserContext(UserId("user-1"), frozenset({"ROLE_EDITOR"})),
@@ -255,13 +267,14 @@ def test_update_draft_rejects_published_novel() -> None:
                 "PATCH",
                 "/manuscripts/novel-001",
                 headers={"authorization": "Bearer access-token"},
-                body={"title": "Nope"},
+                body={"title": "Renamed"},
             ),
             None,
         )
 
-    assert response["statusCode"] == 409
-    assert json.loads(response["body"])["error"] == "conflict"
+    assert response["statusCode"] == 200
+    assert json.loads(response["body"])["title"] == "Renamed"
+    assert json.loads(response["body"])["status"] == "published"
 
 
 def test_publish_route_returns_401_when_bearer_missing() -> None:
@@ -274,7 +287,7 @@ def test_publish_route_returns_401_when_bearer_missing() -> None:
     }
 
 
-def test_get_novels_clamps_oversized_limit() -> None:
+def test_get_novels_rejects_oversized_limit() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
         return_value=UserContext(UserId("viewer-1"), frozenset({"ROLE_USER"})),
@@ -284,8 +297,8 @@ def test_get_novels_clamps_oversized_limit() -> None:
             None,
         )
 
-    assert response["statusCode"] == 200
-    assert json.loads(response["body"])["limit"] == 100
+    assert response["statusCode"] == 400
+    assert json.loads(response["body"])["field"] == "limit"
 
 
 def test_get_novel_returns_published_novel_payload_when_authenticated() -> None:
@@ -673,3 +686,225 @@ def test_hyphenated_isbn_duplicate_is_detected_after_normalization() -> None:
 
     assert response["statusCode"] == 409
     assert json.loads(response["body"])["error"] == "conflict"
+
+
+def _send(
+    method: str,
+    path: str,
+    *,
+    roles: set[str] | None = None,
+    body: dict[str, object] | None = None,
+    params: dict[str, str] | None = None,
+    user_id: str = "user-1",
+    claims: dict[str, object] | None = None,
+) -> tuple[int, Any]:
+    user = UserContext(UserId(user_id), frozenset(roles or {"ROLE_USER"}), dict(claims or {}))
+    with patch("albedo_novels_infrastructure.auth.JwtVerifier.verify", return_value=user):
+        response = lambda_handler(
+            _event(method, path, headers={"authorization": "Bearer access-token"}, query=params, body=body), None
+        )
+    return response["statusCode"], json.loads(response["body"]) if response["body"] else None
+
+
+def _send_anonymous(method: str, path: str) -> tuple[int, Any]:
+    response = lambda_handler(_event(method, path), None)
+    return response["statusCode"], json.loads(response["body"])
+
+
+# Novel metadata, derived figures, and the catalog. The same scenarios run
+# against the FastAPI adapter in tests/test_local_app.py.
+
+@pytest.fixture
+def catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_NOVELS", InMemoryNovelRepository(catalog_novels()))
+    monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_CHAPTERS", InMemoryChapterRepository(catalog_chapters()))
+    monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_LIBRARY", InMemoryLibraryRepository(catalog_favorites()))
+
+
+EDITOR_ROLES = {"ROLE_EDITOR"}
+FULL_METADATA = {
+    "title": "Dragon Ledger",
+    "isbn": "978-0-306-40615-7",
+    "synopsis": "  A ledger of dragons.  ",
+    "coverUrl": "https://covers.example/dragon.png",
+    "genres": ["fantasy", "adventure"],
+    "tags": [" Slow Burn ", "dragons", "DRAGONS"],
+    "completionStatus": "completed",
+}
+INVALID_CREATE_BODIES = [
+    ({"title": ""}, "title"),
+    ({"title": "x" * 256}, "title"),
+    ({"title": "T", "isbn": "1" * 33}, "isbn"),
+    ({"title": "T", "synopsis": "x" * 5001}, "synopsis"),
+    ({"title": "T", "synopsis": 5}, "synopsis"),
+    ({"title": "T", "coverUrl": "ftp://covers.example/a.png"}, "coverUrl"),
+    ({"title": "T", "coverUrl": "https://covers.example/" + "a" * 500}, "coverUrl"),
+    ({"title": "T", "genres": ["fantasy", "drama", "horror", "romance"]}, "genres"),
+    ({"title": "T", "genres": ["space-opera"]}, "genres"),
+    ({"title": "T", "genres": "fantasy"}, "genres"),
+    ({"title": "T", "tags": ["x" * 31]}, "tags"),
+    ({"title": "T", "tags": [f"tag-{index}" for index in range(11)]}, "tags"),
+    ({"title": "T", "tags": [" "]}, "tags"),
+    ({"title": "T", "completionStatus": "finished"}, "completionStatus"),
+]
+INVALID_PATCH_BODIES = [
+    ({}, "body"),
+    ({"status": "published"}, "status"),
+    ({"status": "draft", "title": "Renamed"}, "status"),
+    ({"title": None}, "title"),
+    ({"completionStatus": None}, "completionStatus"),
+    ({"genres": ["space-opera"]}, "genres"),
+    ({"tags": "a, b"}, "tags"),
+    ({"coverUrl": "not a url"}, "coverUrl"),
+]
+
+
+def test_genres_route_lists_allowed_genres_for_any_signed_in_user() -> None:
+    status, body = _send("GET", "/genres", roles={"ROLE_ADMIN"})
+
+    assert status == 200
+    assert body["items"][0] == {"slug": "fantasy", "name": "Fantasy"}
+    assert [item["slug"] for item in body["items"]] == [genre.slug for genre in DEFAULT_GENRES]
+
+
+def test_genres_route_requires_authentication() -> None:
+    status, body = _send_anonymous("GET", "/genres")
+
+    assert status == 401
+    assert body["error"] == "unauthorized"
+
+
+def test_create_manuscript_accepts_metadata_and_uses_the_pen_name_claim() -> None:
+    status, body = _send("POST", "/manuscripts", roles=EDITOR_ROLES, body=FULL_METADATA, claims={"name": "Ash Vale"})
+
+    assert status == 201
+    assert set(body) == MANUSCRIPT_NOVEL_FIELDS
+    assert {key: body[key] for key in MANUSCRIPT_NOVEL_FIELDS - {"id", "createdAt", "updatedAt"}} == {
+        "title": "Dragon Ledger",
+        "authorId": "user-1",
+        "authorName": "Ash Vale",
+        "isbn": "9780306406157",
+        "status": "draft",
+        "synopsis": "A ledger of dragons.",
+        "coverUrl": "https://covers.example/dragon.png",
+        "genres": ["fantasy", "adventure"],
+        "tags": ["slow burn", "dragons"],
+        "completionStatus": "completed",
+        "publishedChapterCount": 0,
+        "latestChapterPublishedAt": None,
+        "favoriteCount": 0,
+        "chapterCount": 0,
+        "draftChapterCount": 0,
+    }
+
+
+def test_create_manuscript_defaults_metadata_and_falls_back_to_the_subject() -> None:
+    status, body = _send("POST", "/manuscripts", roles=EDITOR_ROLES, body={"title": "Plain"}, user_id="writer-9")
+
+    assert status == 201
+    assert (body["authorName"], body["synopsis"], body["coverUrl"]) == ("writer-9", "", None)
+    assert (body["genres"], body["tags"], body["completionStatus"]) == ([], [], "ongoing")
+
+
+@pytest.mark.parametrize(("body", "field"), INVALID_CREATE_BODIES)
+def test_create_manuscript_rejects_invalid_metadata(body: dict[str, object], field: str) -> None:
+    status, response = _send("POST", "/manuscripts", roles=EDITOR_ROLES, body=body)
+
+    assert status == 400
+    assert response["error"] == "validation_error"
+    assert response["field"] == field
+
+
+@pytest.mark.parametrize(("body", "field"), INVALID_PATCH_BODIES)
+def test_update_manuscript_rejects_invalid_changes(body: dict[str, object], field: str) -> None:
+    status, response = _send("PATCH", "/manuscripts/novel-001", roles=EDITOR_ROLES, body=body)
+
+    assert status == 400
+    assert response["error"] == "validation_error"
+    assert response["field"] == field
+
+
+def test_update_after_publication_changes_metadata_and_refreshes_the_author_name() -> None:
+    status, updated = _send(
+        "PATCH",
+        "/manuscripts/novel-001",
+        roles=EDITOR_ROLES,
+        body={
+            "synopsis": "Rewritten.",
+            "coverUrl": "https://covers.example/compass.png",
+            "genres": ["mystery"],
+            "tags": ["Clues"],
+            "completionStatus": "hiatus",
+        },
+        claims={"name": "Pen Name"},
+    )
+    _, public = _send("GET", "/novels/novel-001")
+    _, cleared = _send("PATCH", "/manuscripts/novel-001", roles=EDITOR_ROLES, body={"coverUrl": None, "tags": []})
+
+    assert status == 200
+    assert set(updated) == MANUSCRIPT_NOVEL_FIELDS
+    assert (updated["status"], updated["title"], updated["authorName"]) == ("published", "The Glass Compass", "Pen Name")
+    assert (updated["genres"], updated["tags"], updated["completionStatus"]) == (["mystery"], ["clues"], "hiatus")
+    assert (updated["chapterCount"], updated["publishedChapterCount"], updated["draftChapterCount"]) == (1, 1, 0)
+    assert set(public) == READER_NOVEL_FIELDS
+    assert (public["synopsis"], public["authorName"], public["coverUrl"]) == (
+        "Rewritten.", "Pen Name", "https://covers.example/compass.png",
+    )
+    assert (cleared["coverUrl"], cleared["tags"], cleared["genres"]) == (None, [], ["mystery"])
+    # The token carried no name this time, so the subject is the name again.
+    assert cleared["authorName"] == "user-1"
+
+
+def test_publishing_a_chapter_derives_counts_and_bumps_the_novel_update_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    times = iter(f"2026-09-01T00:00:{second:02d}+00:00" for second in range(1, 60))
+    monkeypatch.setattr("albedo_novels_infrastructure.composition.SystemClock.utcnow_iso", lambda self: next(times))
+    _, first = _send("POST", "/manuscripts/novel-004/chapters", roles=EDITOR_ROLES, body={"title": "One"})
+    _send("POST", "/manuscripts/novel-004/chapters", roles=EDITOR_ROLES, body={"title": "Two"})
+    _send("PUT", f"/manuscripts/novel-004/chapters/{first['chapterId']}", roles=EDITOR_ROLES, body={"body": "Text"})
+    _, before = _send("GET", "/manuscripts/novel-004", roles=EDITOR_ROLES)
+    _send("POST", f"/manuscripts/novel-004/chapters/{first['chapterId']}/publish", roles=EDITOR_ROLES)
+    _, after = _send("GET", "/manuscripts/novel-004", roles=EDITOR_ROLES)
+    _send("PUT", "/library/novel-004/favorite", user_id="reader-1")
+    _, public = _send("GET", "/novels/novel-004")
+    _, listed = _send("GET", "/manuscripts", roles=EDITOR_ROLES)
+
+    assert (before["chapterCount"], before["draftChapterCount"], before["publishedChapterCount"]) == (2, 2, 0)
+    assert before["latestChapterPublishedAt"] is None
+    assert after["status"] == "published"
+    assert (after["chapterCount"], after["draftChapterCount"], after["publishedChapterCount"]) == (2, 1, 1)
+    assert after["updatedAt"] > before["updatedAt"]
+    assert after["latestChapterPublishedAt"] == after["updatedAt"]
+    assert set(public) == READER_NOVEL_FIELDS
+    assert (public["publishedChapterCount"], public["favoriteCount"]) == (1, 1)
+    assert public["latestChapterPublishedAt"] == after["latestChapterPublishedAt"]
+    assert all(set(item) == MANUSCRIPT_NOVEL_FIELDS for item in listed["items"])
+
+
+@pytest.mark.parametrize(("params", "expected", "total"), CATALOG_CASES)
+def test_catalog_searches_filters_sorts_and_pages(catalog: None, params: dict[str, str], expected: list[str], total: int) -> None:
+    status, body = _send("GET", "/novels", params=params)
+
+    assert status == 200
+    assert catalog_ids(body) == expected
+    assert body["total"] == total
+    assert body["limit"] == int(params.get("limit", "20"))
+    assert body["offset"] == int(params.get("offset", "0"))
+
+
+@pytest.mark.parametrize(("params", "field"), INVALID_CATALOG_QUERIES)
+def test_catalog_rejects_invalid_parameters(catalog: None, params: dict[str, str], field: str) -> None:
+    status, body = _send("GET", "/novels", params=params)
+
+    assert status == 400
+    assert body["error"] == "validation_error"
+    assert body["field"] == field
+
+
+def test_catalog_items_carry_metadata_and_reader_figures(catalog: None) -> None:
+    _, body = _send("GET", "/novels", params={"q": "dragon"})
+
+    item = body["items"][0]
+    assert set(item) == READER_NOVEL_FIELDS
+    assert (item["authorName"], item["genres"], item["tags"]) == ("Ash Vale", ["fantasy", "adventure"], ["dragons", "slow burn"])
+    assert (item["publishedChapterCount"], item["favoriteCount"]) == (2, 3)
+    assert item["latestChapterPublishedAt"] == "2026-05-01T00:00:00+00:00"

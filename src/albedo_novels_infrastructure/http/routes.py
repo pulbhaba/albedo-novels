@@ -19,6 +19,7 @@ class Route:
 # iterate this table; they do not implement endpoint behavior themselves.
 ROUTES: tuple[Route, ...] = (
     Route("GET", "/health", "health", False),
+    Route("GET", "/genres", "list_genres", True),
     Route("GET", "/novels", "list_novels", True),
     Route("GET", "/novels/{novel_id}", "get_novel", True),
     Route("GET", "/library", "list_library", True),

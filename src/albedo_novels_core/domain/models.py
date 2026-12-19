@@ -20,6 +20,14 @@ class ChapterStatus(StrEnum):
     PUBLISHED = "published"
 
 
+class CompletionStatus(StrEnum):
+    """Whether the author is still writing the story."""
+
+    ONGOING = "ongoing"
+    COMPLETED = "completed"
+    HIATUS = "hiatus"
+
+
 def normalize_isbn(value: str | None) -> str | None:
     """Return the canonical ISBN form used for storage and uniqueness.
 
@@ -66,6 +74,14 @@ class UserContext:
     def is_editor(self) -> bool:
         return self.has_role(ROLE_EDITOR)
 
+    @property
+    def display_name(self) -> str:
+        """The pen name from the ``name`` claim, falling back to the subject."""
+        name = self.claims.get("name") if self.claims else None
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+        return str(self.user_id)
+
 
 @dataclass(frozen=True)
 class Novel:
@@ -77,6 +93,17 @@ class Novel:
     updated_at: str
     isbn: str | None = None
     last_modified_user_id: UserId | None = None
+    synopsis: str = ""
+    cover_url: str | None = None
+    genres: tuple[str, ...] = ()
+    tags: tuple[str, ...] = ()
+    completion_status: CompletionStatus = CompletionStatus.ONGOING
+    author_name: str | None = None
+
+    @property
+    def display_author_name(self) -> str:
+        """The stored pen name, or the author ID for rows written before it existed."""
+        return self.author_name or str(self.author_id)
 
     def publish(self, updated_at: str, last_modified_user_id: UserId | None = None) -> "Novel":
         return replace(
@@ -86,21 +113,45 @@ class Novel:
             last_modified_user_id=last_modified_user_id or self.last_modified_user_id,
         )
 
-    def update_draft(
-        self,
-        *,
-        title: str | None,
-        isbn: str | None,
-        updated_at: str,
-        last_modified_user_id: UserId,
-    ) -> "Novel":
+    def touch(self, updated_at: str, last_modified_user_id: UserId | None = None) -> "Novel":
         return replace(
             self,
-            title=title if title is not None else self.title,
-            isbn=isbn,
             updated_at=updated_at,
-            last_modified_user_id=last_modified_user_id,
+            last_modified_user_id=last_modified_user_id or self.last_modified_user_id,
         )
+
+
+@dataclass(frozen=True)
+class NovelStats:
+    """Read-side figures derived from chapters and favorites."""
+
+    published_chapter_count: int = 0
+    draft_chapter_count: int = 0
+    latest_chapter_published_at: str | None = None
+    first_chapter_published_at: str | None = None
+    favorite_count: int = 0
+
+    @property
+    def chapter_count(self) -> int:
+        return self.published_chapter_count + self.draft_chapter_count
+
+
+@dataclass(frozen=True)
+class NovelSummary:
+    """A novel together with its derived read-side figures."""
+
+    novel: Novel
+    stats: NovelStats = field(default_factory=NovelStats)
+
+    @property
+    def is_publicly_visible(self) -> bool:
+        return self.novel.status == NovelStatus.PUBLISHED and self.stats.published_chapter_count > 0
+
+
+@dataclass(frozen=True)
+class Genre:
+    slug: str
+    name: str
 
 
 @dataclass(frozen=True)
@@ -114,8 +165,12 @@ class LibraryEntry:
 class LibraryNovel:
     """A readable novel together with the user's favorite metadata."""
 
-    novel: Novel
+    summary: NovelSummary
     favorited_at: str
+
+    @property
+    def novel(self) -> Novel:
+        return self.summary.novel
 
 
 @dataclass(frozen=True)
@@ -157,10 +212,11 @@ class Chapter:
     title: str
     display_order: int
     status: ChapterStatus = ChapterStatus.DRAFT
+    published_at: str | None = None
 
     @property
     def is_published(self) -> bool:
         return self.status == ChapterStatus.PUBLISHED
 
-    def publish(self) -> "Chapter":
-        return replace(self, status=ChapterStatus.PUBLISHED)
+    def publish(self, published_at: str | None = None) -> "Chapter":
+        return replace(self, status=ChapterStatus.PUBLISHED, published_at=published_at)
