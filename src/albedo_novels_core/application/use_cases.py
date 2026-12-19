@@ -292,7 +292,7 @@ class ChapterContentUseCases:
 
     def _authorize_public_read(self, novel_id: NovelId, chapter_id: ChapterId) -> None:
         novel = self._load_novel(novel_id)
-        if novel.status != NovelStatus.PUBLISHED or self._chapters is None:
+        if not self._is_publicly_visible(novel):
             raise NotFoundError("Chapter was not found.")
         chapters = self._chapters.list_by_novel(novel_id)
         chapter = next((item for item in chapters if item.chapter_id == chapter_id), None)
