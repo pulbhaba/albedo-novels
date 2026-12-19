@@ -42,7 +42,9 @@ def test_initialize_database_schema_creates_metadata_tables(tmp_path) -> None:
 
     engine = create_engine(database_url)
     try:
-        assert set(inspect(engine).get_table_names()) == {"chapters", "library_entries", "novels"}
+        assert set(inspect(engine).get_table_names()) == {
+            "chapters", "genres", "library_entries", "novel_genres", "novel_tags", "novels", "schema_migrations",
+        }
     finally:
         engine.dispose()
 
@@ -84,25 +86,18 @@ def test_initialize_database_schema_creates_mysql_database_before_tables(
         engines.append(engine)
         return engine
 
-    created_table_engines: list[object] = []
+    migrated_engines: list[object] = []
     monkeypatch.setattr("albedo_novels_infrastructure.persistence.sqlalchemy.create_engine", fake_create_engine)
     monkeypatch.setattr(
-        "albedo_novels_infrastructure.persistence.sqlalchemy.Base.metadata.create_all",
-        created_table_engines.append,
-    )
-    monkeypatch.setattr(
-        "albedo_novels_infrastructure.persistence.sqlalchemy.inspect",
-        lambda _connection: type(
-            "_Inspector", (),
-            {"get_columns": lambda _self, _table: [{"name": "status"}]},
-        )(),
+        "albedo_novels_infrastructure.persistence.sqlalchemy.run_migrations",
+        migrated_engines.append,
     )
 
     initialize_database_schema("mysql+mysqlconnector://root:test_pass@mysql:3306/novels")
 
     assert statements == ["CREATE DATABASE IF NOT EXISTS novels"]
     assert [engine.database for engine in engines] == [None, "novels"]
-    assert created_table_engines == [engines[1]]
+    assert migrated_engines == [engines[1]]
 
 
 def test_initialize_database_schema_adds_safe_chapter_status_to_existing_table(tmp_path) -> None:

@@ -1,7 +1,19 @@
 """Persistence adapters for the novel service."""
 
+from albedo_novels_infrastructure.persistence.migrations import MIGRATIONS, Migration, run_migrations
 from albedo_novels_infrastructure.persistence.sqlalchemy import (
-    Base, ChapterRow, LibraryEntryRow, NovelRow, SqlAlchemyChapterRepository, SqlAlchemyLibraryRepository, SqlAlchemyNovelRepository,
+    Base,
+    ChapterRow,
+    GenreRow,
+    LibraryEntryRow,
+    NovelGenreRow,
+    NovelRow,
+    NovelTagRow,
+    SqlAlchemyChapterRepository,
+    SqlAlchemyGenreRepository,
+    SqlAlchemyLibraryRepository,
+    SqlAlchemyNovelQueries,
+    SqlAlchemyNovelRepository,
 )
 from albedo_novels_infrastructure.persistence.in_memory import (
     InMemoryChapterRepository, InMemoryLibraryRepository, InMemoryNovelRepository,
@@ -10,6 +22,14 @@ from albedo_novels_infrastructure.persistence.in_memory import (
 __all__ = [
     "Base",
     "ChapterRow",
+    "GenreRow",
+    "MIGRATIONS",
+    "Migration",
+    "NovelGenreRow",
+    "NovelTagRow",
+    "SqlAlchemyGenreRepository",
+    "SqlAlchemyNovelQueries",
+    "run_migrations",
     "InMemoryChapterRepository",
     "InMemoryLibraryRepository",
     "InMemoryNovelRepository",

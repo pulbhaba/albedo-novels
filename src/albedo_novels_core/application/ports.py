@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Mapping, Protocol
+from typing import Mapping, Protocol, Sequence
 
 from albedo_novels_core.domain.models import UserContext
 
@@ -11,13 +11,16 @@ class Authenticator(Protocol):
     def authenticate(self, headers: Mapping[str, object]) -> UserContext:
         ...
 
+from albedo_novels_core.domain.catalog import CatalogPage, CatalogQuery
 from albedo_novels_core.domain.models import (
     Chapter,
     ChapterContent,
     ChapterContentMetadata,
     ChapterId,
+    Genre,
     Novel,
     NovelId,
+    NovelSummary,
     UserId,
 )
 
@@ -84,6 +87,21 @@ class LibraryRepository(Protocol):
 
     def count_by_novel(self, novel_id: NovelId) -> int:
         """Count the users who have favorited a novel."""
+
+
+class NovelQueries(Protocol):
+    """Read side: novels together with figures derived from chapters and favorites."""
+
+    def summaries(self, novel_ids: Sequence[NovelId]) -> dict[NovelId, NovelSummary]:
+        """Return summaries for the existing novels among ``novel_ids``."""
+
+    def search_catalog(self, query: CatalogQuery) -> CatalogPage:
+        """Return one page of publicly visible novels matching ``query``."""
+
+
+class GenreRepository(Protocol):
+    def list_genres(self) -> list[Genre]:
+        """Return the allowed genres in display order."""
 
 
 class IdGenerator(Protocol):

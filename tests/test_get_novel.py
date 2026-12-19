@@ -34,7 +34,7 @@ def _use_cases() -> NovelUseCases:
 
 
 def test_get_novel_returns_published_novel_with_a_published_chapter() -> None:
-    novel = _use_cases().get_novel(UserContext(UserId("reader-1"), frozenset({"ROLE_USER"})), NovelId("novel-001"))
+    novel = _use_cases().get_novel(UserContext(UserId("reader-1"), frozenset({"ROLE_USER"})), NovelId("novel-001")).novel
 
     assert novel.id == "novel-001"
     assert novel.title == "The Glass Compass"

@@ -8,7 +8,15 @@
 --   users ||--o{ library_entries : favorites (user_id)
 --   novels ||--o{ library_entries : favorited_by (novel_id)
 --
--- Novel metadata only. Covers, introductions, and chapter content belong in resources/content stores.
+-- Reference only: the schema is created and upgraded by the ordered migrations
+-- in migrations.py, recorded in schema_migrations. This file shows the result.
+--
+-- Novel metadata only. Cover images and chapter content belong in resources/content stores.
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version VARCHAR(64) NOT NULL PRIMARY KEY,
+    applied_at VARCHAR(64) NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS novels (
     id VARCHAR(255) NOT NULL PRIMARY KEY,
     title VARCHAR(255) NOT NULL,
@@ -18,6 +26,10 @@ CREATE TABLE IF NOT EXISTS novels (
     updated_at VARCHAR(64) NOT NULL,
     isbn VARCHAR(32) NULL UNIQUE,
     last_modified_user_id VARCHAR(255) NULL,
+    synopsis TEXT NULL,
+    cover_url VARCHAR(500) NULL,
+    completion_status VARCHAR(16) NOT NULL DEFAULT 'ongoing',
+    author_name VARCHAR(255) NULL,
     CONSTRAINT novels_status_check CHECK (status IN ('draft', 'published')),
     KEY novels_status_created_idx (status, created_at),
     KEY novels_author_created_idx (author_id, created_at)
@@ -39,8 +51,36 @@ CREATE TABLE IF NOT EXISTS chapters (
     title VARCHAR(255) NOT NULL,
     display_order INTEGER NOT NULL,
     status VARCHAR(16) NOT NULL DEFAULT 'draft',
+    published_at VARCHAR(64) NULL,
     CONSTRAINT chapters_novel_order_unique UNIQUE (novel_id, display_order),
     CONSTRAINT chapters_status_check CHECK (status IN ('draft', 'published')),
     KEY chapters_novel_status_idx (novel_id, status),
     CONSTRAINT chapters_novel_fk FOREIGN KEY (novel_id) REFERENCES novels (id) ON DELETE CASCADE
+);
+
+-- Allowed genres, seeded from DEFAULT_GENRES by migration 0004.
+CREATE TABLE IF NOT EXISTS genres (
+    slug VARCHAR(32) NOT NULL PRIMARY KEY,
+    name VARCHAR(64) NOT NULL,
+    display_order INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS novel_genres (
+    novel_id VARCHAR(255) NOT NULL,
+    genre_slug VARCHAR(32) NOT NULL,
+    display_order INTEGER NOT NULL,
+    PRIMARY KEY (novel_id, genre_slug),
+    KEY novel_genres_genre_idx (genre_slug),
+    CONSTRAINT novel_genres_novel_fk FOREIGN KEY (novel_id) REFERENCES novels (id) ON DELETE CASCADE,
+    CONSTRAINT novel_genres_genre_fk FOREIGN KEY (genre_slug) REFERENCES genres (slug)
+);
+
+-- Tags are stored trimmed and lower-cased.
+CREATE TABLE IF NOT EXISTS novel_tags (
+    novel_id VARCHAR(255) NOT NULL,
+    tag VARCHAR(30) NOT NULL,
+    display_order INTEGER NOT NULL,
+    PRIMARY KEY (novel_id, tag),
+    KEY novel_tags_tag_idx (tag),
+    CONSTRAINT novel_tags_novel_fk FOREIGN KEY (novel_id) REFERENCES novels (id) ON DELETE CASCADE
 );

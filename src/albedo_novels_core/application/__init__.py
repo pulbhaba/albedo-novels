@@ -9,10 +9,14 @@ from albedo_novels_core.application.ports import (
     Clock,
     ChapterRepository,
     ContentStoragePort,
+    GenreRepository,
     IdGenerator,
     LibraryRepository,
+    NovelQueries,
     NovelRepository,
 )
+from albedo_novels_core.application.catalog import PortBackedNovelQueries, StaticGenreRepository
+from albedo_novels_core.domain.metadata import ValidationError
 from albedo_novels_core.application.use_cases import (
     ConflictError,
     CreateNovelCommand,
@@ -38,13 +42,18 @@ __all__ = [
     "DEFAULT_LIST_LIMIT",
     "DuplicateIsbnError",
     "ForbiddenError",
+    "GenreRepository",
     "IdGenerator",
     "LibraryRepository",
     "ListNovelsQuery",
     "MAX_LIST_LIMIT",
     "NotFoundError",
     "NovelListPage",
+    "NovelQueries",
     "NovelRepository",
+    "PortBackedNovelQueries",
+    "StaticGenreRepository",
+    "ValidationError",
     "NovelUseCases",
     "ChapterContentUseCases",
     "ChapterMetadataUseCases",

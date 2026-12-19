@@ -95,7 +95,7 @@ def seeded_chapter_id(novel_id: str) -> ChapterId:
 def seeded_chapters() -> InMemoryChapterRepository:
     """One published opening chapter for every published seeded novel."""
     return InMemoryChapterRepository(
-        Chapter(NovelId(seed.id), seeded_chapter_id(seed.id), "Chapter 1", 1, ChapterStatus.PUBLISHED)
+        Chapter(NovelId(seed.id), seeded_chapter_id(seed.id), "Chapter 1", 1, ChapterStatus.PUBLISHED, seed.updated_at)
         for seed in DEFAULT_SEED
         if seed.status == NovelStatus.PUBLISHED
     )

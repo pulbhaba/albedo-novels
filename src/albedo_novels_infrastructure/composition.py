@@ -17,7 +17,9 @@ from albedo_novels_infrastructure.persistence.seeded_novel_dao import dao_test, 
 from albedo_novels_infrastructure.persistence.sqlalchemy import (
     SessionFactory,
     SqlAlchemyChapterRepository,
+    SqlAlchemyGenreRepository,
     SqlAlchemyLibraryRepository,
+    SqlAlchemyNovelQueries,
     SqlAlchemyNovelRepository,
 )
 
@@ -101,6 +103,8 @@ def build_mysql_http_strategies(
             ids=UuidIdGenerator(),
             clock=SystemClock(),
             chapters=chapters,
+            queries=SqlAlchemyNovelQueries(sessions),
+            genres=SqlAlchemyGenreRepository(sessions),
         ),
         ChapterContentUseCases(
             novels=novels,
@@ -127,6 +131,8 @@ def build_mysql_use_cases() -> NovelUseCases:
         ids=UuidIdGenerator(),
         clock=SystemClock(),
         chapters=SqlAlchemyChapterRepository(sessions),
+        queries=SqlAlchemyNovelQueries(sessions),
+        genres=SqlAlchemyGenreRepository(sessions),
     )
 
 

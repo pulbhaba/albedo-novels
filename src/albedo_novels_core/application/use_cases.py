@@ -1,26 +1,36 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Sequence
+
+from albedo_novels_core.application.catalog import PortBackedNovelQueries, StaticGenreRepository
 
 from albedo_novels_core.application.ports import (
     Clock,
     ChapterRepository,
     ContentStoragePort,
+    GenreRepository,
     IdGenerator,
     LibraryRepository,
+    NovelQueries,
     NovelRepository,
 )
+from albedo_novels_core.domain.catalog import DEFAULT_CATALOG_SORT, CatalogQuery, CatalogSort
+from albedo_novels_core.domain.metadata import DEFAULT_GENRES, require_known_genres
 from albedo_novels_core.domain.models import (
     Chapter,
     ChapterContent,
     ChapterContentMetadata,
     ChapterId,
+    CompletionStatus,
+    Genre,
     LibraryEntry,
     LibraryNovel,
     Novel,
     NovelId,
+    NovelStats,
     NovelStatus,
+    NovelSummary,
     UserContext,
     UserId,
     normalize_isbn,
@@ -74,28 +84,53 @@ class CreateNovelCommand:
     title: str
     author_id: UserId
     isbn: str | None = None
+    synopsis: str = ""
+    cover_url: str | None = None
+    genres: tuple[str, ...] = ()
+    tags: tuple[str, ...] = ()
+    completion_status: CompletionStatus = CompletionStatus.ONGOING
 
 
 @dataclass(frozen=True)
 class UpdateNovelCommand:
+    """A partial manuscript update; ``None`` (or a false ``update_*`` flag) keeps a field.
+
+    ``isbn`` and ``cover_url`` are nullable values, so they use explicit
+    ``update_isbn`` / ``update_cover_url`` flags to tell "clear" from "keep".
+    """
+
     title: str | None = None
     isbn: str | None = None
     update_isbn: bool = False
+    synopsis: str | None = None
+    cover_url: str | None = None
+    update_cover_url: bool = False
+    genres: tuple[str, ...] | None = None
+    tags: tuple[str, ...] | None = None
+    completion_status: CompletionStatus | None = None
 
 
 @dataclass(frozen=True)
 class ListNovelsQuery:
-    """Pagination parameters for the listing use case."""
+    """Pagination, filters, and order for novel listings.
+
+    Filters and order apply to the public catalog only; manuscript listings
+    use the pagination fields.
+    """
 
     limit: int = 20
     offset: int = 0
+    text: str | None = None
+    genre: str | None = None
+    completion_status: CompletionStatus | None = None
+    sort: CatalogSort = DEFAULT_CATALOG_SORT
 
 
 @dataclass(frozen=True)
 class NovelListPage:
-    """A single page of novels plus the total count."""
+    """A single page of novel summaries plus the total count."""
 
-    items: Sequence[Novel]
+    items: Sequence[NovelSummary]
     total: int
     limit: int
     offset: int
@@ -116,15 +151,24 @@ class NovelUseCases:
         ids: IdGenerator,
         clock: Clock,
         chapters: ChapterRepository | None = None,
+        queries: NovelQueries | None = None,
+        genres: GenreRepository | None = None,
     ) -> None:
         self._novels = novels
         self._library = library
         self._ids = ids
         self._clock = clock
         self._chapters = chapters
+        self._queries = queries if queries is not None else PortBackedNovelQueries(novels, chapters, library)
+        self._genres = genres if genres is not None else StaticGenreRepository(DEFAULT_GENRES)
 
-    def create_novel(self, user: UserContext, command: CreateNovelCommand) -> Novel:
+    def list_genres(self, user: UserContext) -> list[Genre]:
+        """Any signed-in caller may read the allowed genres."""
+        return self._genres.list_genres()
+
+    def create_novel(self, user: UserContext, command: CreateNovelCommand) -> NovelSummary:
         _require_editor(user)
+        self._require_known_genres(command.genres)
         now = self._clock.utcnow_iso()
         novel = Novel(
             id=NovelId(self._ids.new_id()),
@@ -135,32 +179,51 @@ class NovelUseCases:
             updated_at=now,
             isbn=normalize_isbn(command.isbn),
             last_modified_user_id=user.user_id,
+            synopsis=command.synopsis,
+            cover_url=command.cover_url,
+            genres=tuple(command.genres),
+            tags=tuple(command.tags),
+            completion_status=command.completion_status,
+            author_name=user.display_name,
         )
-        return self._novels.save(novel)
+        return self._with_stats(self._novels.save(novel))
 
-    def update_draft(self, user: UserContext, novel_id: NovelId, command: UpdateNovelCommand) -> Novel:
+    def update_manuscript(self, user: UserContext, novel_id: NovelId, command: UpdateNovelCommand) -> NovelSummary:
+        """Update an owned manuscript's metadata, before or after publication.
+
+        The publication status is not editable here; it changes only when a
+        chapter is published. The author name is refreshed from the token.
+        """
         _require_editor(user)
         novel = _load_owned_novel(self._novels, user, novel_id)
-        if novel.status != NovelStatus.DRAFT:
-            raise ConflictError("Published novels cannot be updated through the draft update path.")
-
-        updated = novel.update_draft(
-            title=command.title,
+        if command.genres is not None:
+            self._require_known_genres(command.genres)
+        updated = replace(
+            novel,
+            title=command.title if command.title is not None else novel.title,
             isbn=normalize_isbn(command.isbn) if command.update_isbn else novel.isbn,
+            synopsis=command.synopsis if command.synopsis is not None else novel.synopsis,
+            cover_url=command.cover_url if command.update_cover_url else novel.cover_url,
+            genres=tuple(command.genres) if command.genres is not None else novel.genres,
+            tags=tuple(command.tags) if command.tags is not None else novel.tags,
+            completion_status=(
+                command.completion_status if command.completion_status is not None else novel.completion_status
+            ),
+            author_name=user.display_name,
             updated_at=self._clock.utcnow_iso(),
             last_modified_user_id=user.user_id,
         )
-        return self._novels.save(updated)
+        return self._with_stats(self._novels.save(updated))
 
     def add_favorite(self, user: UserContext, novel_id: NovelId) -> LibraryEntry:
         _require_reader(user)
-        novel = self._load_novel(novel_id)
-        if not self._is_publicly_visible(novel):
+        summary = self._queries.summaries([novel_id]).get(novel_id)
+        if summary is None or not summary.is_publicly_visible:
             raise NotFoundError("Novel was not found.")
 
         entry = LibraryEntry(
             user_id=user.user_id,
-            novel_id=novel.id,
+            novel_id=summary.novel.id,
             created_at=self._clock.utcnow_iso(),
         )
         return self._library.save(entry)
@@ -177,66 +240,68 @@ class NovelUseCases:
         rows are intentionally omitted from the view.
         """
         _require_reader(user)
+        entries = self._library.list_by_user(user.user_id)
+        summaries = self._queries.summaries([entry.novel_id for entry in entries])
         items: list[LibraryNovel] = []
-        for entry in self._library.list_by_user(user.user_id):
-            novel = self._novels.get(entry.novel_id)
-            if novel is not None and self._is_publicly_visible(novel):
-                items.append(LibraryNovel(novel=novel, favorited_at=entry.created_at))
+        for entry in entries:
+            summary = summaries.get(entry.novel_id)
+            if summary is not None and summary.is_publicly_visible:
+                items.append(LibraryNovel(summary=summary, favorited_at=entry.created_at))
         return items
 
     def list_novels(self, user: UserContext, query: ListNovelsQuery) -> NovelListPage:
+        """Search the public catalog: published novels with a published chapter."""
         _require_reader(user)
         limit, offset = _normalize_pagination(query.limit, query.offset)
-        visible = [
-            novel for novel in self._novels.list_published()
-            if self._has_published_chapter(novel.id)
-        ]
-        visible.sort(key=lambda novel: (-self._library.count_by_novel(novel.id), novel.id))
-        return NovelListPage(
-            items=visible[offset : offset + limit],
-            total=len(visible),
-            limit=limit,
-            offset=offset,
+        if query.genre is not None:
+            self._require_known_genres([query.genre], field="genre")
+        text = query.text.strip() if query.text else None
+        page = self._queries.search_catalog(
+            CatalogQuery(
+                text=text or None,
+                genre=query.genre,
+                completion_status=query.completion_status,
+                sort=query.sort,
+                limit=limit,
+                offset=offset,
+            )
         )
+        return NovelListPage(items=list(page.items), total=page.total, limit=limit, offset=offset)
 
-    def get_novel(self, user: UserContext, novel_id: NovelId) -> Novel:
+    def get_novel(self, user: UserContext, novel_id: NovelId) -> NovelSummary:
         _require_reader(user)
-        novel = self._load_novel(novel_id)
-        if not self._is_publicly_visible(novel):
+        summary = self._queries.summaries([novel_id]).get(novel_id)
+        if summary is None or not summary.is_publicly_visible:
             raise NotFoundError("Novel was not found.")
-        return novel
+        return summary
 
     def list_manuscripts(self, user: UserContext, query: ListNovelsQuery) -> NovelListPage:
         _require_editor(user)
         limit, offset = _normalize_pagination(query.limit, query.offset)
         manuscripts = self._novels.list_by_author(user.user_id)
+        page = manuscripts[offset : offset + limit]
+        stats = self._queries.summaries([novel.id for novel in page])
         return NovelListPage(
-            items=manuscripts[offset : offset + limit],
+            items=[
+                NovelSummary(novel, stats[novel.id].stats if novel.id in stats else NovelStats())
+                for novel in page
+            ],
             total=len(manuscripts),
             limit=limit,
             offset=offset,
         )
 
-    def get_manuscript(self, user: UserContext, novel_id: NovelId) -> Novel:
+    def get_manuscript(self, user: UserContext, novel_id: NovelId) -> NovelSummary:
         _require_editor(user)
-        return _load_owned_novel(self._novels, user, novel_id)
+        return self._with_stats(_load_owned_novel(self._novels, user, novel_id))
 
-    def _is_publicly_visible(self, novel: Novel) -> bool:
-        return (
-            novel.status == NovelStatus.PUBLISHED
-            and self._has_published_chapter(novel.id)
-        )
+    def _with_stats(self, novel: Novel) -> NovelSummary:
+        found = self._queries.summaries([novel.id]).get(novel.id)
+        return NovelSummary(novel, found.stats if found is not None else NovelStats())
 
-    def _has_published_chapter(self, novel_id: NovelId) -> bool:
-        if self._chapters is None:
-            return False
-        return any(chapter.is_published for chapter in self._chapters.list_by_novel(novel_id))
-
-    def _load_novel(self, novel_id: NovelId) -> Novel:
-        novel = self._novels.get(novel_id)
-        if novel is None:
-            raise NotFoundError("Novel was not found.")
-        return novel
+    def _require_known_genres(self, slugs: Sequence[str], field: str = "genres") -> None:
+        if slugs:
+            require_known_genres(slugs, self._genres.list_genres(), field)
 
 
 class ChapterContentUseCases:
@@ -402,14 +467,14 @@ class ChapterMetadataUseCases:
         if self._content.get_latest(novel_id, chapter_id) is None:
             raise ConflictError("Save chapter content before publishing it.")
 
+        # Publishing any chapter makes the book public and counts as a novel
+        # update, so catalog "updated" ordering and updatedAt move together.
+        now = self._clock.utcnow_iso()
         if novel.status != NovelStatus.PUBLISHED:
-            self._novels.save(
-                novel.publish(
-                    updated_at=self._clock.utcnow_iso(),
-                    last_modified_user_id=user.user_id,
-                )
-            )
-        return self._chapters.save(chapter.publish())
+            self._novels.save(novel.publish(updated_at=now, last_modified_user_id=user.user_id))
+        else:
+            self._novels.save(novel.touch(updated_at=now, last_modified_user_id=user.user_id))
+        return self._chapters.save(chapter.publish(published_at=now))
 
     def _load_novel(self, novel_id: NovelId) -> Novel:
         novel = self._novels.get(novel_id)

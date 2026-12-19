@@ -144,18 +144,70 @@ uvicorn albedo_novels_local.app:app --reload --port 8000
 ```
 
 The public `GET /health` endpoint returns the service health payload. When
-`NOVELS_DB_URL` is unset, the authenticated `GET /novels` endpoint serves the
-deterministic seeded in-memory data. When it is set, the same endpoint reads
-the configured SQL database with `limit` and `offset` pagination. In both
-modes, the catalog contains only published novels with at least one published
-chapter and orders those books by library-favorite count, highest first, with
-the novel ID as a deterministic tie-breaker. Draft books and published books
-without a published chapter are omitted.
+`NOVELS_DB_URL` is unset, the authenticated endpoints serve deterministic
+seeded in-memory data; when it is set, they use the configured SQL database.
+Both modes implement the same contract below.
 
-The authenticated `GET /novels/{novelId}` endpoint returns a published novel
-only when it has a published chapter. Hidden and missing novels both return
-`404`, so direct IDs do not reveal unpublished work, including from an owner or
-editor. Manuscript work uses the protected routes below.
+### Novel representation
+
+Every novel response uses these fields. Reader views (`/novels`,
+`/novels/{novelId}`, `/library`) contain the first table; manuscript views
+(every `/manuscripts` novel response) add the second.
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `id` | string | Novel ID |
+| `title` | string | 1–255 characters |
+| `authorId` | string | Author's token subject |
+| `authorName` | string | Pen name from the token `name` claim, else the subject; refreshed on every create and update by the author. The claim is trimmed and whitespace-collapsed; it is ignored (the subject is used) when longer than 50 characters or when it contains control or format characters such as bidi overrides or zero-width spaces (a zero-width joiner between visible characters is allowed) |
+| `isbn` | string or `null` | Stored without hyphens or spaces, upper-case `X` |
+| `status` | `"draft"` or `"published"` | Publication status; changes only by publishing a chapter |
+| `createdAt`, `updatedAt` | ISO-8601 string | `updatedAt` also moves whenever a chapter is published |
+| `synopsis` | string | Plain text, at most 5000 characters; `""` when unset |
+| `coverUrl` | string or `null` | Absolute `http`/`https` URL, at most 500 characters, without a user name or password and without whitespace, control, or format characters |
+| `genres` | string[] | 0–3 genre slugs from `GET /genres`, in the author's order |
+| `tags` | string[] | 0–10 free-text tags, 1–30 characters, trimmed, lower-cased, de-duplicated |
+| `completionStatus` | `"ongoing"`, `"completed"`, or `"hiatus"` | Default `"ongoing"` |
+| `publishedChapterCount` | integer | Published chapters |
+| `latestChapterPublishedAt` | ISO-8601 string or `null` | Most recent chapter publication |
+| `favoriteCount` | integer | Readers who added the novel to their library |
+
+| Manuscript-only field | Type | Notes |
+| --- | --- | --- |
+| `chapterCount` | integer | All chapters |
+| `draftChapterCount` | integer | Unpublished chapters |
+
+Counts are computed with aggregate SQL queries, not per novel.
+
+### Catalog
+
+`GET /novels` (`ROLE_USER`) returns `{"items": [<novel>], "total", "limit",
+"offset"}` for published novels with at least one published chapter. Draft
+books and published books without a published chapter are never listed.
+
+| Parameter | Values | Default |
+| --- | --- | --- |
+| `q` | Case-insensitive substring of the title, author name, or any tag; at most 100 characters; blank is ignored | none |
+| `genre` | A genre slug from `GET /genres` | none |
+| `status` | `ongoing`, `completed`, or `hiatus` (the completion status) | none |
+| `sort` | `updated` (latest chapter publication, newest first), `popular` (favorite count, highest first), `new` (first chapter publication, then creation, newest first), `title` (case-insensitive A–Z) | `updated` |
+| `limit` | Integer 1–100 | 20 |
+| `offset` | Integer 0–100000 | 0 |
+
+Ties are broken deterministically: `popular` by latest chapter publication and
+then ID, the other orders by novel ID. Any invalid parameter, including an
+unknown genre, returns `400` with
+`{"error": "validation_error", "message": "...", "field": "<parameter>"}`.
+
+`GET /novels/{novelId}` (`ROLE_USER`) returns one novel under the same
+visibility rule. Hidden and missing novels both return `404`, so direct IDs do
+not reveal unpublished work, including to an owner or editor.
+
+`GET /genres` returns the allowed genres for any signed-in user, whatever their
+roles: `{"items": [{"slug": "fantasy", "name": "Fantasy"}, ...]}`. The list
+starts as fantasy, sci-fi, romance, mystery, thriller, horror, adventure,
+action, comedy, drama, slice-of-life, historical, litrpg, cultivation,
+school-life, isekai, poetry, and non-fiction.
 
 ### Authorization
 
@@ -175,7 +227,11 @@ the caller to be the novel's author: another author's novel returns
 `404 not_found`, exactly like a missing one, so manuscript IDs do not reveal
 other writers' work.
 
-Errors use the body `{"error": "<code>", "message": "<text>"}`. Unknown paths
+Errors use the body `{"error": "<code>", "message": "<text>"}`; validation
+errors (`400 validation_error`) also name the offending input in `field`
+(`title`, `isbn`, `synopsis`, `coverUrl`, `genres`, `tags`, `completionStatus`,
+`status`, or `body` for a manuscript; the query parameter for the catalog).
+Unknown paths
 return `404 not_found`; a known path with an unsupported method returns
 `405 method_not_allowed` with an `Allow` header. `OPTIONS` requests that are not
 answered as an allowed CORS preflight return `204` without authentication.
@@ -185,24 +241,31 @@ and bodies.
 ### Manuscript operations
 
 All `/manuscripts` routes require `ROLE_EDITOR`; other signed-in users receive
-`403`. `GET /manuscripts` returns `limit`/`offset` metadata and only novels
+`403`. `GET /manuscripts` returns `limit`/`offset` metadata (out-of-range values are clamped to 1–100 and 0–100000) and only novels
 authored by the signed-in user. It includes drafts and books with published
 chapters.
 
 The remaining manuscript routes act only on the caller's own novels; any other
 novel ID returns `404`:
 
-- `POST /manuscripts` validates a title and optional ISBN, creates a draft
-  owned by the signed-in editor, and returns `201`. The ISBN may be absent,
-  `null`, or blank (stored as `null`); any number of novels may have no ISBN.
-  ISBNs are stored without hyphens or spaces and with an upper-case `X`
-  check digit, so `0-306-40615-x` and `030640615X` are the same ISBN.
+- `POST /manuscripts` creates a draft owned by the signed-in editor and
+  returns `201` with the manuscript view. The body requires `title` and accepts
+  `isbn`, `synopsis`, `coverUrl`, `genres`, `tags`, and `completionStatus`
+  (rules in the table above; omitted fields take their defaults). The ISBN may
+  be absent, `null`, or blank (stored as `null`); any number of novels may have
+  no ISBN. ISBNs are stored without hyphens or spaces and with an upper-case
+  `X` check digit, so `0-306-40615-x` and `030640615X` are the same ISBN.
   An ISBN already used by another novel returns `409 conflict`.
-- `GET /manuscripts/{novelId}` returns manuscript metadata without requiring it
-  to be publicly visible.
-- `PATCH /manuscripts/{novelId}` updates the title and/or ISBN of an owned
-  draft. Published novels and ISBNs used by another novel return `409`, and
-  invalid or empty updates return `400`.
+- `GET /manuscripts/{novelId}` returns the manuscript view without requiring
+  the novel to be publicly visible.
+- `PATCH /manuscripts/{novelId}` updates any of `title`, `isbn`, `synopsis`,
+  `coverUrl`, `genres`, `tags`, and `completionStatus`, before or after
+  publication. Fields absent from the body are kept; `null` clears `isbn`,
+  `coverUrl`, and `synopsis`, and `[]` or `null` clears `genres` and `tags`
+  (the lists are replaced, not merged). `status` is not editable: a body
+  containing it returns `400` with `field` `status`. A body without any
+  updatable field returns `400` with `field` `body`; an ISBN used by another
+  novel returns `409`. The author name is refreshed from the token.
 - `GET` and `POST /manuscripts/{novelId}/chapters` list and create chapter
   metadata. New chapters are drafts in display order and all manuscript
   chapters are returned, including unpublished ones.
@@ -224,6 +287,8 @@ receive `403` and other authors receive `404`.
 
 The first published chapter also changes its novel to `published`, which makes
 the book eligible for the common catalog. Later chapters publish independently.
+Every chapter publication records the chapter's publication time and bumps the
+novel's `updatedAt`, which drives the catalog's default `updated` order.
 The API does not expose submission, review, approval, rejection, or scheduled
 publication states. Frontend clients place the publish action on the draft
 chapter card, refresh the chapter and parent book after success, and present
@@ -289,18 +354,41 @@ writes and `kms:Decrypt` for reads, scoped to that key.
 
 ## SQLAlchemy persistence
 
-Novel persistence stores lightweight metadata only. The `novels` table contains
-the title, author ID, publication status, ISBN, timestamps, and last modifier;
-the `chapters` table contains chapter IDs, titles, display order, and
-publication status. An existing database gets the status column with a `draft`
-default, keeping old chapters private until publication. Chapter
-bodies, covers, introductions, and full text belong in resource/content
-storage. The schema is in
+Novel persistence stores lightweight metadata only. The `novels` table holds
+the title, author ID and name, publication and completion status, ISBN,
+synopsis, cover URL, timestamps, and last modifier; `novel_genres` and
+`novel_tags` hold the ordered genre slugs and tags; `genres` holds the allowed
+genres; the `chapters` table holds chapter IDs, titles, display order,
+publication status, and publication time. Chapter bodies and cover images
+belong in resource/content storage. The resulting schema is documented in
 `src/albedo_novels_infrastructure/persistence/schema.sql`.
 The baseline ER model and its auth-owned `users` boundary are documented in
-[issue #35](https://github.com/pulbhaba/albedo-novels/issues/35); the SQLAlchemy
-models in the same persistence package implement the `novels`,
-`library_entries`, and `chapters` tables.
+[issue #35](https://github.com/pulbhaba/albedo-novels/issues/35).
+
+### Schema migrations
+
+The schema is managed by ordered migrations in
+`src/albedo_novels_infrastructure/persistence/migrations.py`. Applied versions
+are recorded in the `schema_migrations` table. `initialize_database_schema()`
+creates the MySQL database if necessary and applies every pending migration in
+order; the local runner calls it at startup when `NOVELS_DB_URL` is set. Each
+migration runs in a transaction together with its version row; because MySQL
+commits DDL implicitly, every migration also inspects the schema before
+changing it, so re-running after an interruption is safe. On MySQL a named
+lock (`GET_LOCK`) serializes concurrent starts. Released migrations are never
+edited; schema changes add a new migration.
+
+| Version | Change |
+| --- | --- |
+| `0001` | Create the `novels`, `library_entries`, and `chapters` tables if missing |
+| `0002` | Add `chapters.status` (default `draft`, so existing chapters stay private) and its index if missing |
+| `0003` | Add novel `synopsis`, `cover_url`, `completion_status` (default `ongoing`), and `author_name` (backfilled from `author_id`); add `chapters.published_at`, backfilled for published chapters from the novel's `updated_at` |
+| `0004` | Create `genres` (seeded with the default list), `novel_genres`, and `novel_tags` |
+| `0005` | Normalize stored ISBNs; when two novels normalize to the same ISBN, the oldest (`created_at`, then ID) keeps it and the others are set to `null` with a logged warning |
+
+The Lambda runner does not migrate at cold start; apply migrations to a
+deployed database (for example by calling `initialize_database_schema()` from
+a one-off job) before deploying a release that needs them.
 
 The Lambda runner uses `build_mysql_http_strategies()` to wire the novel,
 library, and chapter metadata routes to SQLAlchemy repositories using
@@ -309,7 +397,7 @@ library, and chapter metadata routes to SQLAlchemy repositories using
 runner uses the same MySQL-backed composition when `NOVELS_DB_URL` is set and
 keeps the seeded in-memory metadata composition when it is unset. In the
 Compose stack, `novels-api` targets the separate `novels` schema on the shared
-MySQL server and creates the schema and tables at startup if necessary. Novel
+MySQL server and creates the schema and applies pending migrations at startup. Novel
 metadata and favorites persist in the `mysql-data` volume; chapter bodies
 persist separately in the `novels-chapter-content` volume. `docker compose
 down --volumes` removes both local volumes. Direct local runs without
@@ -339,7 +427,8 @@ AUTH_AUDIENCE=albedo-novel-service
 AUTH_JWKS_URL=https://auth.example.com/.well-known/jwks.json
 ```
 
-Tokens must contain `sub` and `roles` claims. The adapter accepts a roles array
+Tokens must contain `sub` and `roles` claims; an optional `name` claim supplies
+the author's pen name. The adapter accepts a roles array
 or a whitespace/comma-separated roles string and exposes the normalized roles to
 the framework-free core layer.
 

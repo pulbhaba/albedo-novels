@@ -31,15 +31,18 @@ def test_schema_creates_only_the_service_owned_tables() -> None:
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
 
-    assert set(inspect(engine).get_table_names()) == {"novels", "library_entries", "chapters"}
+    assert set(inspect(engine).get_table_names()) == {
+        "novels", "library_entries", "chapters", "genres", "novel_genres", "novel_tags",
+    }
     assert {column["name"] for column in inspect(engine).get_columns("novels")} == {
         "id", "title", "author_id", "status", "created_at", "updated_at", "isbn", "last_modified_user_id",
+        "synopsis", "cover_url", "completion_status", "author_name",
     }
     assert {column["name"] for column in inspect(engine).get_columns("library_entries")} == {
         "user_id", "novel_id", "created_at",
     }
     assert {column["name"] for column in inspect(engine).get_columns("chapters")} == {
-        "id", "novel_id", "title", "display_order", "status",
+        "id", "novel_id", "title", "display_order", "status", "published_at",
     }
     assert NovelRow.__table__.c.status.nullable is False
     assert LibraryEntryRow.__table__.c.novel_id.foreign_keys
