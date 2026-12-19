@@ -22,12 +22,14 @@ from albedo_novels_core.domain.metadata import (
     parse_tags,
 )
 from albedo_novels_core.domain.models import (
+    MAX_DISPLAY_NAME_LENGTH,
     ChapterContent,
     CompletionStatus,
     LibraryEntry,
     NovelStatus,
     UserContext,
     UserId,
+    sanitize_display_name,
 )
 from albedo_novels_infrastructure.persistence.in_memory import (
     InMemoryChapterRepository,
@@ -113,7 +115,22 @@ def test_genre_slugs_are_limited_to_three_distinct_slugs() -> None:
         parse_genre_slugs("fantasy")
 
 
-@pytest.mark.parametrize("value", ["ftp://covers.example/a.png", "covers.example/a.png", "https://", 3, "https://x/" + "a" * 500])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "ftp://covers.example/a.png",
+        "covers.example/a.png",
+        "https://",
+        3,
+        "https://x/" + "a" * 500,
+        "https://user:pass@covers.example/a.png",
+        "https://trusted.example@evil.example/a.png",
+        "https://covers.example/a\x00.png",
+        "https://covers.example/\u202ea.png",
+        "https://covers.example/\u200ba.png",
+        "https://[covers.example/a.png",
+    ],
+)
 def test_invalid_cover_urls_are_rejected(value: object) -> None:
     with pytest.raises(ValidationError) as error:
         parse_cover_url(value)
@@ -291,3 +308,45 @@ def test_catalog_items_carry_reader_figures() -> None:
     assert stats.draft_chapter_count == 1
     assert stats.latest_chapter_published_at == "2026-05-01T00:00:00+00:00"
     assert stats.favorite_count == 3
+
+
+# Pen names from the token -----------------------------------------------------
+
+UNSAFE_NAMES = [
+    "x" * 300,
+    "x" * (MAX_DISPLAY_NAME_LENGTH + 1),
+    "Ash \u202eelaV",
+    "Ash\u2066Vale\u2069",
+    "Ash\u200bVale",
+    "Ash\u200eVale",
+    "\ufeffAsh",
+    "Ash\x00Vale",
+    "Ash\nVale\x07",
+    "\u200dAsh",
+    "Ash \u200d Vale",
+    "   ",
+    42,
+]
+
+
+@pytest.mark.parametrize("claim", UNSAFE_NAMES)
+def test_unsafe_name_claims_are_rejected(claim: object) -> None:
+    assert sanitize_display_name(claim) is None
+
+
+def test_name_claims_are_trimmed_collapsed_and_may_join_emoji() -> None:
+    assert sanitize_display_name("  Ash   Vale ") == "Ash Vale"
+    assert sanitize_display_name("x" * MAX_DISPLAY_NAME_LENGTH) == "x" * MAX_DISPLAY_NAME_LENGTH
+    assert sanitize_display_name("Dev \U0001f469\u200d\U0001f4bb") == "Dev \U0001f469\u200d\U0001f4bb"
+
+
+@pytest.mark.parametrize("claim", ["x" * 300, "Ash \u202eelaV"])
+def test_unsafe_name_claim_falls_back_to_the_subject_on_create_and_update(claim: str) -> None:
+    novels, _, _, _ = _world()
+    editor = UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}), {"name": claim})
+
+    created = novels.create_novel(editor, CreateNovelCommand("Title", editor.user_id)).novel
+    updated = novels.update_manuscript(editor, created.id, UpdateNovelCommand(title="Renamed")).novel
+
+    assert created.author_name == "author-1"
+    assert updated.author_name == "author-1"

@@ -92,7 +92,7 @@ class ListManuscriptsStrategy:
     def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
         assert user is not None
         limit = _coerce_int(request.query.get("limit"), DEFAULT_LIMIT, maximum=MAX_LIMIT)
-        offset = _coerce_int(request.query.get("offset"), 0, minimum=0)
+        offset = _coerce_int(request.query.get("offset"), 0, minimum=0, maximum=MAX_OFFSET)
         try:
             page = self._use_cases.list_manuscripts(user, ListNovelsQuery(limit=limit, offset=offset))
         except ForbiddenError as error:
@@ -115,7 +115,7 @@ class CreateNovelStrategy:
     def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
         assert user is not None
         if not isinstance(request.body, Mapping):
-            return _validation_error("Request body must be a JSON object.")
+            return _field_error(ValidationError("body", "Request body must be a JSON object."))
         try:
             command = _create_novel_command(request.body, user.user_id)
             summary = self._use_cases.create_novel(user, command)
@@ -165,7 +165,7 @@ class UpdateManuscriptStrategy:
     def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
         assert user is not None
         if not isinstance(request.body, Mapping):
-            return _validation_error("Request body must be a JSON object.")
+            return _field_error(ValidationError("body", "Request body must be a JSON object."))
         try:
             command = _update_novel_command(request.body)
             summary = self._use_cases.update_manuscript(user, NovelId(_novel_id(request, path_params)), command)
@@ -489,7 +489,9 @@ def genre_to_dict(genre: Genre) -> dict[str, Any]:
     return {"slug": genre.slug, "name": genre.name}
 
 
-_INTEGER = re.compile(r"[+-]?\d+")
+_INTEGER = re.compile(r"[+-]?\d{1,18}")
+# Deepest page a listing serves; larger offsets are a client error, not a 500.
+MAX_OFFSET = 100_000
 
 
 def _query_int(query: Mapping[str, object], name: str, default: int, minimum: int, maximum: int | None = None) -> int:
@@ -530,7 +532,7 @@ def _catalog_query(query: Mapping[str, object]) -> ListNovelsQuery:
         raise ValidationError("sort", f"sort must be one of: {allowed}.") from None
     return ListNovelsQuery(
         limit=_query_int(query, "limit", DEFAULT_LIMIT, 1, MAX_LIMIT),
-        offset=_query_int(query, "offset", 0, 0),
+        offset=_query_int(query, "offset", 0, 0, MAX_OFFSET),
         text=text,
         genre=genre.lower() if genre is not None else None,
         completion_status=status,

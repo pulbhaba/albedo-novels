@@ -6,6 +6,7 @@ normalized domain value, or raises :class:`ValidationError` naming the field.
 from __future__ import annotations
 
 from collections.abc import Sequence
+import unicodedata
 from urllib.parse import urlsplit
 
 from albedo_novels_core.domain.models import CompletionStatus, Genre
@@ -92,9 +93,18 @@ def parse_cover_url(value: object) -> str | None:
         return None
     if len(url) > MAX_COVER_URL_LENGTH:
         raise ValidationError("coverUrl", f"coverUrl must be {MAX_COVER_URL_LENGTH} characters or fewer.")
-    parts = urlsplit(url)
-    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc or any(character.isspace() for character in url):
+    if any(character.isspace() or unicodedata.category(character)[0] == "C" for character in url):
+        raise ValidationError("coverUrl", "coverUrl must not contain whitespace, control, or format characters.")
+    try:
+        parts = urlsplit(url)
+        has_userinfo = parts.username is not None or parts.password is not None
+        hostname = parts.hostname
+    except ValueError:
+        raise ValidationError("coverUrl", "coverUrl must be an absolute http or https URL.") from None
+    if parts.scheme.lower() not in {"http", "https"} or not hostname:
         raise ValidationError("coverUrl", "coverUrl must be an absolute http or https URL.")
+    if has_userinfo or "@" in parts.netloc:
+        raise ValidationError("coverUrl", "coverUrl must not contain a user name or password.")
     return url
 
 

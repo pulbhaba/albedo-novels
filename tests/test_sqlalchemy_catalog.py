@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
-from albedo_novels_core.application import ListNovelsQuery, NovelUseCases, PortBackedNovelQueries
+from albedo_novels_core.application import CreateNovelCommand, ListNovelsQuery, NovelUseCases, PortBackedNovelQueries
 from albedo_novels_core.domain.catalog import CatalogQuery, CatalogSort
 from albedo_novels_core.domain.models import CompletionStatus, NovelId, UserContext, UserId
 from albedo_novels_infrastructure.persistence.in_memory import (
@@ -150,3 +150,23 @@ def test_sql_list_manuscripts_reports_draft_counts(sql_world) -> None:
     assert dragon.stats.chapter_count == 3
     assert dragon.stats.draft_chapter_count == 1
     assert dragon.stats.favorite_count == 3
+
+
+@pytest.mark.parametrize("claim", ["x" * 300, "Ash \u202eelaV", "Ash Vale"])
+def test_sql_create_stores_only_a_safe_pen_name(tmp_path, claim: str) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'names.db'}")
+    run_migrations(engine)
+    sessions = sessionmaker(bind=engine, expire_on_commit=False)
+    use_cases = NovelUseCases(
+        SqlAlchemyNovelRepository(sessions), SqlAlchemyLibraryRepository(sessions), _Ids(), _Clock(),
+        chapters=SqlAlchemyChapterRepository(sessions), queries=SqlAlchemyNovelQueries(sessions),
+        genres=SqlAlchemyGenreRepository(sessions),
+    )
+    editor = UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}), {"name": claim})
+    try:
+        created = use_cases.create_novel(editor, CreateNovelCommand("Title", editor.user_id))
+        stored = SqlAlchemyNovelRepository(sessions).get(created.novel.id)
+    finally:
+        engine.dispose()
+
+    assert stored.author_name == ("Ash Vale" if claim == "Ash Vale" else "author-1")

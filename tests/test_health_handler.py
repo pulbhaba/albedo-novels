@@ -908,3 +908,19 @@ def test_catalog_items_carry_metadata_and_reader_figures(catalog: None) -> None:
     assert (item["authorName"], item["genres"], item["tags"]) == ("Ash Vale", ["fantasy", "adventure"], ["dragons", "slow burn"])
     assert (item["publishedChapterCount"], item["favoriteCount"]) == (2, 3)
     assert item["latestChapterPublishedAt"] == "2026-05-01T00:00:00+00:00"
+
+
+@pytest.mark.parametrize(("method", "path"), [("POST", "/manuscripts"), ("PATCH", "/manuscripts/novel-004")])
+def test_non_object_manuscript_body_names_the_body_field(method: str, path: str) -> None:
+    status, response = _send(method, path, roles=EDITOR_ROLES, body=["not", "an", "object"])
+
+    assert status == 400
+    assert response == {"error": "validation_error", "message": "Request body must be a JSON object.", "field": "body"}
+
+
+def test_bidi_and_over_long_name_claims_fall_back_to_the_subject() -> None:
+    _, long_name = _send("POST", "/manuscripts", roles=EDITOR_ROLES, body={"title": "A"}, claims={"name": "x" * 300})
+    _, bidi_name = _send("PATCH", "/manuscripts/novel-004", roles=EDITOR_ROLES, body={"title": "B"}, claims={"name": "\u202eevil"})
+
+    assert long_name["authorName"] == "user-1"
+    assert bidi_name["authorName"] == "user-1"

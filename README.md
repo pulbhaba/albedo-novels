@@ -159,12 +159,12 @@ Every novel response uses these fields. Reader views (`/novels`,
 | `id` | string | Novel ID |
 | `title` | string | 1–255 characters |
 | `authorId` | string | Author's token subject |
-| `authorName` | string | Pen name from the token `name` claim, else the subject; refreshed on every create and update by the author |
+| `authorName` | string | Pen name from the token `name` claim, else the subject; refreshed on every create and update by the author. The claim is trimmed and whitespace-collapsed; it is ignored (the subject is used) when longer than 50 characters or when it contains control or format characters such as bidi overrides or zero-width spaces (a zero-width joiner between visible characters is allowed) |
 | `isbn` | string or `null` | Stored without hyphens or spaces, upper-case `X` |
 | `status` | `"draft"` or `"published"` | Publication status; changes only by publishing a chapter |
 | `createdAt`, `updatedAt` | ISO-8601 string | `updatedAt` also moves whenever a chapter is published |
 | `synopsis` | string | Plain text, at most 5000 characters; `""` when unset |
-| `coverUrl` | string or `null` | Absolute `http`/`https` URL, at most 500 characters |
+| `coverUrl` | string or `null` | Absolute `http`/`https` URL, at most 500 characters, without a user name or password and without whitespace, control, or format characters |
 | `genres` | string[] | 0–3 genre slugs from `GET /genres`, in the author's order |
 | `tags` | string[] | 0–10 free-text tags, 1–30 characters, trimmed, lower-cased, de-duplicated |
 | `completionStatus` | `"ongoing"`, `"completed"`, or `"hiatus"` | Default `"ongoing"` |
@@ -192,7 +192,7 @@ books and published books without a published chapter are never listed.
 | `status` | `ongoing`, `completed`, or `hiatus` (the completion status) | none |
 | `sort` | `updated` (latest chapter publication, newest first), `popular` (favorite count, highest first), `new` (first chapter publication, then creation, newest first), `title` (case-insensitive A–Z) | `updated` |
 | `limit` | Integer 1–100 | 20 |
-| `offset` | Integer 0 or greater | 0 |
+| `offset` | Integer 0–100000 | 0 |
 
 Ties are broken deterministically: `popular` by latest chapter publication and
 then ID, the other orders by novel ID. Any invalid parameter, including an
@@ -241,7 +241,7 @@ and bodies.
 ### Manuscript operations
 
 All `/manuscripts` routes require `ROLE_EDITOR`; other signed-in users receive
-`403`. `GET /manuscripts` returns `limit`/`offset` metadata and only novels
+`403`. `GET /manuscripts` returns `limit`/`offset` metadata (out-of-range values are clamped to 1–100 and 0–100000) and only novels
 authored by the signed-in user. It includes drafts and books with published
 chapters.
 

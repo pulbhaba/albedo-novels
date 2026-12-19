@@ -133,6 +133,8 @@ INVALID_CATALOG_QUERIES: list[tuple[dict[str, str], str]] = [
     ({"limit": "ten"}, "limit"),
     ({"offset": "-1"}, "offset"),
     ({"offset": "1.5"}, "offset"),
+    ({"offset": "100001"}, "offset"),
+    ({"offset": "99999999999999999999"}, "offset"),
     ({"sort": "random"}, "sort"),
     ({"status": "done"}, "status"),
     ({"genre": "not-a-genre"}, "genre"),
