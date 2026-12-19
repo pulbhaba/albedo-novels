@@ -5,13 +5,19 @@ on:
     branches: [dev]
   push:
     branches: [dev]
+    tags:
+      - 'v*.*.*'
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test-and-package:
-    name: Test and package Lambda
+    name: Test and package release candidates
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -33,6 +39,30 @@ jobs:
       - name: Run tests
         run: .venv/bin/python -m pytest -q tests/
 
+      - name: Validate release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          .venv/bin/python - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          pattern = re.compile(
+              r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+              r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
+          )
+          if not pattern.fullmatch(tag):
+              raise SystemExit(f"Release tag {tag!r} is not valid vMAJOR.MINOR.PATCH semver")
+          if tag != f"v{version}":
+              raise SystemExit(
+                  f"Release tag {tag!r} does not match pyproject.toml version {version!r}"
+              )
+          print(f"Release tag {tag} matches pyproject.toml version {version}")
+          PY
+
       - name: Build Lambda package
         run: PYTHON_BIN="$GITHUB_WORKSPACE/.venv/bin/python" ./scripts/build_lambda.sh
 
@@ -46,6 +76,7 @@ jobs:
               "albedo_novels_lambda/handler.py",
               "boto3/__init__.py",
               "jwt/__init__.py",
+              "mysql/connector/__init__.py",
               "sqlalchemy/__init__.py",
           }
 
@@ -57,3 +88,105 @@ jobs:
               raise SystemExit(f"Lambda package is missing required entries: {sorted(missing)}")
           print(f"Verified handler and runtime packages in {artifact}")
           PY
+
+      - name: Build server wheel
+        run: |
+          mkdir -p dist/wheel
+          .venv/bin/python -m pip wheel \
+            --disable-pip-version-check \
+            --no-deps \
+            --no-build-isolation \
+            --wheel-dir dist/wheel \
+            .
+
+      - name: Verify server wheel contents and local extra
+        run: |
+          .venv/bin/python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          wheels = sorted(Path("dist/wheel").glob("albedo_novel_service-*-py3-none-any.whl"))
+          if len(wheels) != 1:
+              raise SystemExit(f"Expected one server wheel, found: {wheels}")
+
+          wheel = wheels[0]
+          required_entries = {
+              "albedo_novels_local/__main__.py",
+              "albedo_novels_lambda/handler.py",
+              "albedo_novels_core/__init__.py",
+              "albedo_novels_infrastructure/__init__.py",
+          }
+
+          with ZipFile(wheel) as package:
+              entries = set(package.namelist())
+              metadata_name = next(
+                  name for name in entries if name.endswith(".dist-info/METADATA")
+              )
+              metadata = package.read(metadata_name).decode("utf-8")
+
+          missing = required_entries - entries
+          if missing:
+              raise SystemExit(f"Server wheel is missing required entries: {sorted(missing)}")
+          if "Provides-Extra: local" not in metadata:
+              raise SystemExit("Server wheel is missing the local optional-dependency extra")
+          print(f"Verified server wheel {wheel}")
+          PY
+
+      - name: Stage release assets
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            release_tag="${GITHUB_REF_NAME}"
+          else
+            release_tag="dev-${GITHUB_SHA::12}"
+          fi
+          version="$(.venv/bin/python -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"])')"
+          wheel_asset="albedo_novel_service-${version}-py3-none-any.whl"
+          lambda_asset="albedo-novels-lambda-${release_tag}.zip"
+
+          mkdir -p release
+          cp "dist/wheel/${wheel_asset}" "release/${wheel_asset}"
+          cp dist/albedo-novels-lambda.zip "release/${lambda_asset}"
+          (
+            cd release
+            sha256sum "${wheel_asset}" > "${wheel_asset}.sha256"
+            sha256sum "${lambda_asset}" > "${lambda_asset}.sha256"
+          )
+          ls -l release
+
+      - name: Upload release candidates
+        uses: actions/upload-artifact@v7
+        with:
+          name: novels-release-candidates
+          path: release/
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test-and-package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release candidates
+        uses: actions/download-artifact@v8
+        with:
+          name: novels-release-candidates
+          path: release
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${tag}" release/* --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${tag}" release/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${tag}" \
+              --verify-tag \
+              --generate-notes
+          fi
