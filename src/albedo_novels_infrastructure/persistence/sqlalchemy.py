@@ -1,8 +1,11 @@
 """SQLAlchemy persistence adapters for novel metadata and favorites."""
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import replace
+import threading
+import time
 from typing import Any
 
 from sqlalchemy import (
@@ -19,13 +22,15 @@ from sqlalchemy import (
     func,
     or_,
     select,
+    update,
 )
 from sqlalchemy.engine import URL, make_url
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from albedo_novels_core.application.use_cases import DuplicateIsbnError
 from albedo_novels_core.domain.catalog import CatalogPage, CatalogQuery, CatalogSort
+from albedo_novels_core.domain.metadata import ValidationError
 from albedo_novels_core.domain.models import (
     Chapter,
     ChapterId,
@@ -94,6 +99,14 @@ class ChapterRow(Base):
         String(16), nullable=False, default=ChapterStatus.DRAFT.value, server_default=ChapterStatus.DRAFT.value
     )
     published_at: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    updated_at: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_published_at: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    word_count: Mapped[int] = mapped_column(nullable=False, default=0, server_default="0")
+    published_version: Mapped[int | None] = mapped_column(nullable=True)
+    # NULL marks a row written before versions were tracked; the use cases
+    # reconcile it with content storage on first access.
+    latest_version: Mapped[int | None] = mapped_column(nullable=True)
 
 
 class GenreRow(Base):
@@ -120,6 +133,65 @@ class NovelTagRow(Base):
 
 
 SessionFactory = Callable[[], Session]
+
+
+class TransactionalSessions:
+    """A session factory with a unit of work.
+
+    Outside :meth:`atomic` every call returns a new session, as a plain
+    ``sessionmaker`` does. Inside it, every repository call in the same thread
+    shares one session: their ``commit`` only flushes, and the block commits
+    once at the end or rolls everything back on an error.
+    """
+
+    def __init__(self, factory: SessionFactory) -> None:
+        self._factory = factory
+        self._local = threading.local()
+
+    def __call__(self) -> Session:
+        shared = getattr(self._local, "session", None)
+        if shared is None:
+            return self._factory()
+        return _SharedSession(shared)  # type: ignore[return-value]
+
+    @contextmanager
+    def atomic(self) -> Iterator[None]:
+        if getattr(self._local, "session", None) is not None:
+            yield
+            return
+        session = self._factory()
+        self._local.session = session
+        try:
+            yield
+            session.commit()
+        except BaseException:
+            session.rollback()
+            raise
+        finally:
+            self._local.session = None
+            session.close()
+
+
+class _SharedSession:
+    """The session of an enclosing unit of work, as seen by one repository call."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def __enter__(self) -> "_SharedSession":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def commit(self) -> None:
+        self._session.flush()
+
+    def close(self) -> None:
+        return None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
 
 
 def initialize_database_schema(database_url: str) -> None:
@@ -205,6 +277,18 @@ class SqlAlchemyNovelRepository:
     def count_all(self) -> int:
         with self._session_factory() as session:
             return int(session.scalar(select(func.count()).select_from(NovelRow)) or 0)
+
+    def delete(self, novel_id: NovelId) -> None:
+        """Delete the novel and every row that references it in one transaction.
+
+        Child rows are deleted explicitly so the result does not depend on
+        foreign-key enforcement (SQLite does not enforce it by default).
+        """
+        with self._session_factory() as session:
+            for table in (ChapterRow, LibraryEntryRow, NovelGenreRow, NovelTagRow):
+                session.execute(delete(table).where(table.novel_id == str(novel_id)))
+            session.execute(delete(NovelRow).where(NovelRow.id == str(novel_id)))
+            session.commit()
 
     def _list(self, *criteria: Any) -> list[Novel]:
         with self._session_factory() as session:
@@ -375,8 +459,25 @@ class SqlAlchemyLibraryRepository:
             )
             return int(session.scalar(statement) or 0)
 
+    def delete_by_novel(self, novel_id: NovelId) -> None:
+        with self._session_factory() as session:
+            session.execute(delete(LibraryEntryRow).where(LibraryEntryRow.novel_id == str(novel_id)))
+            session.commit()
+
+
+# Attempts at appending a chapter when a concurrent writer takes the same
+# display order or the database reports a transient lock conflict.
+CHAPTER_CREATE_ATTEMPTS = 5
+
 
 class SqlAlchemyChapterRepository:
+    """Chapter metadata with a contiguous, unique display order per novel.
+
+    Writes that change display orders first lock the novel row (``SELECT ...
+    FOR UPDATE`` on MySQL; SQLite serializes writers itself), so appends,
+    deletes, and reorders of one novel do not interleave.
+    """
+
     def __init__(self, session_factory: SessionFactory) -> None:
         self._session_factory = session_factory
 
@@ -386,13 +487,40 @@ class SqlAlchemyChapterRepository:
             if row is None:
                 row = ChapterRow(id=str(chapter.chapter_id))
                 session.add(row)
-            row.novel_id = str(chapter.novel_id)
-            row.title = chapter.title
-            row.display_order = chapter.display_order
-            row.status = chapter.status.value
-            row.published_at = chapter.published_at
+            _copy_chapter_to_row(chapter, row)
             session.commit()
         return chapter
+
+    def create(self, chapter: Chapter) -> Chapter:
+        for attempt in range(1, CHAPTER_CREATE_ATTEMPTS + 1):
+            with self._session_factory() as session:
+                try:
+                    _lock_novel(session, chapter.novel_id)
+                    created = replace(chapter, display_order=self._next_display_order(session, chapter.novel_id))
+                    row = ChapterRow(id=str(created.chapter_id))
+                    _copy_chapter_to_row(created, row)
+                    session.add(row)
+                    session.commit()
+                    return created
+                except (IntegrityError, OperationalError):
+                    session.rollback()
+                    if attempt == CHAPTER_CREATE_ATTEMPTS:
+                        raise
+            time.sleep(0.01 * attempt)
+        raise AssertionError("unreachable")
+
+    @staticmethod
+    def _next_display_order(session: Session, novel_id: NovelId) -> int:
+        last = session.scalar(select(func.max(ChapterRow.display_order)).where(ChapterRow.novel_id == str(novel_id)))
+        return int(last or 0) + 1
+
+    def get(self, novel_id: NovelId, chapter_id: ChapterId, for_update: bool = False) -> Chapter | None:
+        statement = select(ChapterRow).where(ChapterRow.id == str(chapter_id), ChapterRow.novel_id == str(novel_id))
+        if for_update:
+            statement = statement.with_for_update()
+        with self._session_factory() as session:
+            row = session.scalars(statement.execution_options(populate_existing=True)).first()
+            return _chapter_from_row(row) if row is not None else None
 
     def list_by_novel(self, novel_id: NovelId) -> list[Chapter]:
         with self._session_factory() as session:
@@ -400,18 +528,103 @@ class SqlAlchemyChapterRepository:
                 select(ChapterRow)
                 .where(ChapterRow.novel_id == str(novel_id))
                 .order_by(ChapterRow.display_order.asc(), ChapterRow.id.asc())
+                .execution_options(populate_existing=True)
             ).all()
-            return [
-                Chapter(
-                    novel_id=NovelId(row.novel_id),
-                    chapter_id=ChapterId(row.id),
-                    title=row.title,
-                    display_order=row.display_order,
-                    status=ChapterStatus(row.status),
-                    published_at=row.published_at,
-                )
-                for row in rows
-            ]
+            return [_chapter_from_row(row) for row in rows]
+
+    def delete(self, novel_id: NovelId, chapter_id: ChapterId) -> None:
+        with self._session_factory() as session:
+            _lock_novel(session, novel_id)
+            session.execute(
+                delete(ChapterRow).where(ChapterRow.id == str(chapter_id), ChapterRow.novel_id == str(novel_id))
+            )
+            remaining = _chapter_ids_in_order(session, novel_id)
+            _renumber(session, novel_id, remaining)
+            session.commit()
+
+    def reorder(self, novel_id: NovelId, chapter_ids: Sequence[ChapterId]) -> None:
+        requested = [str(chapter_id) for chapter_id in chapter_ids]
+        with self._session_factory() as session:
+            _lock_novel(session, novel_id)
+            current = _chapter_ids_in_order(session, novel_id)
+            if len(requested) != len(current) or set(requested) != set(current):
+                session.rollback()
+                raise ValidationError("chapterIds", "chapterIds must list every chapter of the novel exactly once.")
+            _renumber(session, novel_id, requested)
+            session.commit()
+
+    def delete_by_novel(self, novel_id: NovelId) -> None:
+        with self._session_factory() as session:
+            session.execute(delete(ChapterRow).where(ChapterRow.novel_id == str(novel_id)))
+            session.commit()
+
+
+def _lock_novel(session: Session, novel_id: NovelId) -> None:
+    session.execute(select(NovelRow.id).where(NovelRow.id == str(novel_id)).with_for_update())
+
+
+def _chapter_ids_in_order(session: Session, novel_id: NovelId) -> list[str]:
+    return list(
+        session.scalars(
+            select(ChapterRow.id)
+            .where(ChapterRow.novel_id == str(novel_id))
+            .order_by(ChapterRow.display_order.asc(), ChapterRow.id.asc())
+        )
+    )
+
+
+def _renumber(session: Session, novel_id: NovelId, ordered_ids: Sequence[str]) -> None:
+    """Set display orders 1..n without breaking ``UNIQUE(novel_id, display_order)``.
+
+    Phase one negates every order (distinct negatives cannot collide with each
+    other or with the positives being replaced); phase two writes the final
+    positive orders, which are all free by then.
+    """
+    session.execute(
+        update(ChapterRow)
+        .where(ChapterRow.novel_id == str(novel_id), ChapterRow.display_order > 0)
+        .values(display_order=-ChapterRow.display_order)
+        .execution_options(synchronize_session=False)
+    )
+    for position, chapter_id in enumerate(ordered_ids, start=1):
+        session.execute(
+            update(ChapterRow)
+            .where(ChapterRow.id == chapter_id)
+            .values(display_order=position)
+            .execution_options(synchronize_session=False)
+        )
+    session.expire_all()
+
+
+def _copy_chapter_to_row(chapter: Chapter, row: ChapterRow) -> None:
+    row.novel_id = str(chapter.novel_id)
+    row.title = chapter.title
+    row.display_order = chapter.display_order
+    row.status = chapter.status.value
+    row.published_at = chapter.published_at
+    row.created_at = chapter.created_at
+    row.updated_at = chapter.updated_at
+    row.last_published_at = chapter.last_published_at
+    row.word_count = chapter.word_count
+    row.published_version = chapter.published_version
+    row.latest_version = chapter.latest_version
+
+
+def _chapter_from_row(row: ChapterRow) -> Chapter:
+    return Chapter(
+        novel_id=NovelId(row.novel_id),
+        chapter_id=ChapterId(row.id),
+        title=row.title,
+        display_order=row.display_order,
+        status=ChapterStatus(row.status),
+        published_at=row.published_at,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+        last_published_at=row.last_published_at,
+        word_count=int(row.word_count or 0),
+        published_version=row.published_version,
+        latest_version=row.latest_version,
+    )
 
 
 def _copy_novel_to_row(novel: Novel, row: NovelRow) -> None:

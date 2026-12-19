@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from typing import Mapping, Protocol, Sequence
 
 from albedo_novels_core.domain.models import UserContext
@@ -26,7 +27,12 @@ from albedo_novels_core.domain.models import (
 
 
 class ContentStoragePort(Protocol):
-    """Persist and retrieve immutable chapter body versions."""
+    """Persist and retrieve chapter body versions.
+
+    ``save`` creates a version or replaces it in place. The use cases only
+    replace the latest version while it is an unpublished draft, so published
+    versions are never changed.
+    """
 
     def save(self, content: ChapterContent) -> ChapterContent:
         ...
@@ -40,14 +46,52 @@ class ContentStoragePort(Protocol):
     def list_versions(self, novel_id: NovelId, chapter_id: ChapterId) -> list[ChapterContentMetadata]:
         ...
 
+    def delete_chapter(self, novel_id: NovelId, chapter_id: ChapterId) -> None:
+        """Remove every version of one chapter; missing content is not an error."""
+
+    def delete_novel(self, novel_id: NovelId) -> None:
+        """Remove every version of every chapter of one novel."""
+
 
 class ChapterRepository(Protocol):
-    """Persist chapter navigation metadata independently of chapter bodies."""
+    """Persist chapter metadata independently of chapter bodies.
+
+    ``display_order`` is unique per novel and kept contiguous from 1.
+    """
 
     def save(self, chapter: Chapter) -> Chapter:
-        ...
+        """Insert or update one chapter, keeping its display order."""
+
+    def create(self, chapter: Chapter) -> Chapter:
+        """Insert a new chapter at the end of its novel.
+
+        The repository assigns ``display_order`` (last + 1) safely under
+        concurrent creation and returns the stored chapter.
+        """
+
+    def get(self, novel_id: NovelId, chapter_id: ChapterId, for_update: bool = False) -> Chapter | None:
+        """Load one chapter of a novel; ``for_update`` locks it for the current transaction."""
 
     def list_by_novel(self, novel_id: NovelId) -> list[Chapter]:
+        ...
+
+    def delete(self, novel_id: NovelId, chapter_id: ChapterId) -> None:
+        """Delete one chapter and renumber the rest contiguously, atomically."""
+
+    def reorder(self, novel_id: NovelId, chapter_ids: Sequence[ChapterId]) -> None:
+        """Set display orders 1..n in the given order, atomically.
+
+        ``chapter_ids`` must be a permutation of the novel's chapters.
+        """
+
+    def delete_by_novel(self, novel_id: NovelId) -> None:
+        """Delete every chapter of one novel."""
+
+
+class UnitOfWork(Protocol):
+    """Group repository writes into one transaction where the store supports it."""
+
+    def atomic(self) -> AbstractContextManager[None]:
         ...
 
 
@@ -74,6 +118,9 @@ class NovelRepository(Protocol):
     def count_all(self) -> int:
         """Return the total number of novels regardless of status."""
 
+    def delete(self, novel_id: NovelId) -> None:
+        """Delete a novel together with its stored chapters, classifications, and favorites."""
+
 
 class LibraryRepository(Protocol):
     def save(self, entry: object) -> object:
@@ -87,6 +134,9 @@ class LibraryRepository(Protocol):
 
     def count_by_novel(self, novel_id: NovelId) -> int:
         """Count the users who have favorited a novel."""
+
+    def delete_by_novel(self, novel_id: NovelId) -> None:
+        """Remove every user's favorite of one novel."""
 
 
 class NovelQueries(Protocol):

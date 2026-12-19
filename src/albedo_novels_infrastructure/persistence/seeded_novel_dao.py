@@ -13,6 +13,7 @@ from albedo_novels_core.domain.models import (
     NovelId,
     NovelStatus,
     UserId,
+    count_words,
     normalize_isbn,
 )
 from albedo_novels_infrastructure.persistence.in_memory import (
@@ -78,6 +79,9 @@ class SeededNovelDao:
     def count_all(self) -> int:
         return len(self._novels)
 
+    def delete(self, novel_id: NovelId) -> None:
+        self._novels = [novel for novel in self._novels if novel.id != novel_id]
+
 
 def _ordered(novels: Iterable[Novel]) -> list[Novel]:
     by_id = sorted(novels, key=lambda novel: novel.id)
@@ -92,10 +96,27 @@ def seeded_chapter_id(novel_id: str) -> ChapterId:
     return ChapterId(f"{novel_id}-chapter-1")
 
 
+def _seed_body(seed: SeededNovel) -> str:
+    return f"The opening chapter of {seed.title}."
+
+
 def seeded_chapters() -> InMemoryChapterRepository:
     """One published opening chapter for every published seeded novel."""
     return InMemoryChapterRepository(
-        Chapter(NovelId(seed.id), seeded_chapter_id(seed.id), "Chapter 1", 1, ChapterStatus.PUBLISHED, seed.updated_at)
+        Chapter(
+            NovelId(seed.id),
+            seeded_chapter_id(seed.id),
+            "Chapter 1",
+            1,
+            ChapterStatus.PUBLISHED,
+            published_at=seed.updated_at,
+            created_at=seed.updated_at,
+            updated_at=seed.updated_at,
+            last_published_at=seed.updated_at,
+            word_count=count_words(_seed_body(seed)),
+            published_version=1,
+            latest_version=1,
+        )
         for seed in DEFAULT_SEED
         if seed.status == NovelStatus.PUBLISHED
     )
@@ -111,7 +132,7 @@ def seeded_content() -> InMemoryContentStorage:
             novel_id=NovelId(seed.id),
             chapter_id=seeded_chapter_id(seed.id),
             version=1,
-            body=f"The opening chapter of {seed.title}.",
+            body=_seed_body(seed),
             created_at=seed.updated_at,
             created_by=UserId(seed.author_id),
         ))

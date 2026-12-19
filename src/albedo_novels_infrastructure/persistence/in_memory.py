@@ -1,9 +1,11 @@
 """In-memory persistence adapters for framework-free tests."""
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from dataclasses import replace
 
 from albedo_novels_core.application.use_cases import DuplicateIsbnError
+from albedo_novels_core.domain.metadata import ValidationError
 from albedo_novels_core.domain.models import (
     ChapterContent,
     ChapterContentMetadata,
@@ -39,6 +41,14 @@ class InMemoryContentStorage:
         versions = [item for item in self._content.values() if item.novel_id == novel_id and item.chapter_id == chapter_id]
         return [item.metadata() for item in sorted(versions, key=lambda item: item.version, reverse=True)]
 
+    def delete_chapter(self, novel_id: NovelId, chapter_id: ChapterId) -> None:
+        for key in [key for key in self._content if key[0] == novel_id and key[1] == chapter_id]:
+            del self._content[key]
+
+    def delete_novel(self, novel_id: NovelId) -> None:
+        for key in [key for key in self._content if key[0] == novel_id]:
+            del self._content[key]
+
 
 class InMemoryChapterRepository:
     """Store chapter navigation metadata independently from chapter bodies.
@@ -56,9 +66,37 @@ class InMemoryChapterRepository:
         self._chapters[chapter.chapter_id] = chapter
         return chapter
 
+    def create(self, chapter: Chapter) -> Chapter:
+        last = max((item.display_order for item in self.list_by_novel(chapter.novel_id)), default=0)
+        return self.save(replace(chapter, display_order=last + 1))
+
+    def get(self, novel_id: NovelId, chapter_id: ChapterId, for_update: bool = False) -> Chapter | None:
+        chapter = self._chapters.get(chapter_id)
+        return chapter if chapter is not None and chapter.novel_id == novel_id else None
+
     def list_by_novel(self, novel_id: NovelId) -> list[Chapter]:
         chapters = (chapter for chapter in self._chapters.values() if chapter.novel_id == novel_id)
         return sorted(chapters, key=lambda chapter: (chapter.display_order, chapter.chapter_id))
+
+    def delete(self, novel_id: NovelId, chapter_id: ChapterId) -> None:
+        if self.get(novel_id, chapter_id) is None:
+            return
+        del self._chapters[chapter_id]
+        self._renumber([chapter.chapter_id for chapter in self.list_by_novel(novel_id)])
+
+    def reorder(self, novel_id: NovelId, chapter_ids: Sequence[ChapterId]) -> None:
+        current = {chapter.chapter_id for chapter in self.list_by_novel(novel_id)}
+        if len(chapter_ids) != len(current) or set(chapter_ids) != current:
+            raise ValidationError("chapterIds", "chapterIds must list every chapter of the novel exactly once.")
+        self._renumber(chapter_ids)
+
+    def delete_by_novel(self, novel_id: NovelId) -> None:
+        for chapter in self.list_by_novel(novel_id):
+            del self._chapters[chapter.chapter_id]
+
+    def _renumber(self, chapter_ids: Sequence[ChapterId]) -> None:
+        for position, chapter_id in enumerate(chapter_ids, start=1):
+            self._chapters[chapter_id] = replace(self._chapters[chapter_id], display_order=position)
 
 
 class InMemoryNovelRepository:
@@ -90,6 +128,9 @@ class InMemoryNovelRepository:
 
     def count_all(self) -> int:
         return len(self._novels)
+
+    def delete(self, novel_id: NovelId) -> None:
+        self._novels.pop(novel_id, None)
 
     @staticmethod
     def _ordered(novels: Iterable[Novel]) -> list[Novel]:
@@ -128,3 +169,7 @@ class InMemoryLibraryRepository:
 
     def count_by_novel(self, novel_id: NovelId) -> int:
         return sum(1 for entry in self._entries.values() if entry.novel_id == novel_id)
+
+    def delete_by_novel(self, novel_id: NovelId) -> None:
+        for key in [key for key in self._entries if key[1] == novel_id]:
+            del self._entries[key]

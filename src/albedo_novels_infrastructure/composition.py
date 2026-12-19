@@ -21,6 +21,7 @@ from albedo_novels_infrastructure.persistence.sqlalchemy import (
     SqlAlchemyLibraryRepository,
     SqlAlchemyNovelQueries,
     SqlAlchemyNovelRepository,
+    TransactionalSessions,
 )
 
 
@@ -38,13 +39,14 @@ def configured_database_url(environment: Mapping[str, str] | None = None) -> str
     return database_url or None
 
 
-def build_use_cases() -> NovelUseCases:
+def build_use_cases(content_storage: ContentStoragePort | None = None) -> NovelUseCases:
     return NovelUseCases(
         novels=_LOCAL_NOVELS,
         library=_LOCAL_LIBRARY,
         ids=UuidIdGenerator(),
         clock=SystemClock(),
         chapters=_LOCAL_CHAPTERS,
+        content=content_storage if content_storage is not None else _local_content_storage(),
     )
 
 
@@ -72,7 +74,7 @@ def build_chapter_metadata_use_cases(
 def build_http_strategies(content_storage: ContentStoragePort | None = None) -> dict[str, RequestStrategy]:
     resolved_content = content_storage if content_storage is not None else _local_content_storage()
     return build_strategies(
-        build_use_cases(),
+        build_use_cases(resolved_content),
         build_content_use_cases(resolved_content),
         build_chapter_metadata_use_cases(resolved_content),
     )
@@ -92,7 +94,9 @@ def build_mysql_http_strategies(
     content_storage: ContentStoragePort | None = None,
 ) -> dict[str, RequestStrategy]:
     """Build HTTP strategies with SQL-backed novel and chapter metadata."""
-    sessions = session_factory or _mysql_session_factory()
+    # One transactional factory shared by every repository, so a use case's
+    # unit of work spans all of them.
+    sessions = TransactionalSessions(session_factory or _mysql_session_factory())
     novels = SqlAlchemyNovelRepository(sessions)
     chapters = SqlAlchemyChapterRepository(sessions)
     resolved_content = content_storage if content_storage is not None else _s3_content_storage()
@@ -105,12 +109,15 @@ def build_mysql_http_strategies(
             chapters=chapters,
             queries=SqlAlchemyNovelQueries(sessions),
             genres=SqlAlchemyGenreRepository(sessions),
+            content=resolved_content,
+            uow=sessions,
         ),
         ChapterContentUseCases(
             novels=novels,
             content=resolved_content,
             clock=SystemClock(),
             chapters=chapters,
+            uow=sessions,
         ),
         ChapterMetadataUseCases(
             novels=novels,
@@ -118,13 +125,14 @@ def build_mysql_http_strategies(
             ids=UuidIdGenerator(),
             content=resolved_content,
             clock=SystemClock(),
+            uow=sessions,
         ),
     )
 
 
 def build_mysql_use_cases() -> NovelUseCases:
     """Build use cases backed by SQLAlchemy and the configured MySQL database."""
-    sessions = _mysql_session_factory()
+    sessions = TransactionalSessions(_mysql_session_factory())
     return NovelUseCases(
         novels=SqlAlchemyNovelRepository(sessions),
         library=SqlAlchemyLibraryRepository(sessions),
@@ -133,18 +141,20 @@ def build_mysql_use_cases() -> NovelUseCases:
         chapters=SqlAlchemyChapterRepository(sessions),
         queries=SqlAlchemyNovelQueries(sessions),
         genres=SqlAlchemyGenreRepository(sessions),
+        uow=sessions,
     )
 
 
 def build_mysql_chapter_metadata_use_cases() -> ChapterMetadataUseCases:
     """Build chapter metadata use cases backed by the configured MySQL database."""
-    sessions = _mysql_session_factory()
+    sessions = TransactionalSessions(_mysql_session_factory())
     return ChapterMetadataUseCases(
         novels=SqlAlchemyNovelRepository(sessions),
         chapters=SqlAlchemyChapterRepository(sessions),
         ids=UuidIdGenerator(),
         content=_s3_content_storage(),
         clock=SystemClock(),
+        uow=sessions,
     )
 
 

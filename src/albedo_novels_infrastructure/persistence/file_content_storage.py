@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -17,7 +18,11 @@ from albedo_novels_core.domain.models import (
 
 
 class FileContentStorage(ContentStoragePort):
-    """Persist immutable chapter content versions as JSON files."""
+    """Persist chapter content versions as JSON files.
+
+    Saving an existing version replaces its file atomically; the use cases
+    only do that for unpublished drafts.
+    """
 
     def __init__(self, directory: str | Path) -> None:
         directory_value = str(directory).strip()
@@ -38,6 +43,7 @@ class FileContentStorage(ContentStoragePort):
                 "body": content.body,
                 "createdAt": content.created_at,
                 "createdBy": str(content.created_by),
+                "updatedAt": content.updated_at,
             },
             ensure_ascii=False,
             separators=(",", ":"),
@@ -57,9 +63,10 @@ class FileContentStorage(ContentStoragePort):
                 temporary_file.flush()
                 os.fsync(temporary_file.fileno())
 
-            # A hard link publishes the complete file atomically and fails if
-            # this immutable version already exists.
-            os.link(temporary_path, destination)
+            # Renaming publishes the complete file atomically, replacing an
+            # earlier save of the same draft version.
+            os.replace(temporary_path, destination)
+            temporary_path = None
         finally:
             if temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)
@@ -88,6 +95,7 @@ class FileContentStorage(ContentStoragePort):
             body=payload["body"],
             created_at=payload["createdAt"],
             created_by=UserId(payload["createdBy"]),
+            updated_at=payload.get("updatedAt"),
         )
 
     def list_versions(self, novel_id: NovelId, chapter_id: ChapterId) -> list[ChapterContentMetadata]:
@@ -96,6 +104,12 @@ class FileContentStorage(ContentStoragePort):
             for version in self._version_numbers(novel_id, chapter_id)
             if (content := self.get_version(novel_id, chapter_id, version)) is not None
         ]
+
+    def delete_chapter(self, novel_id: NovelId, chapter_id: ChapterId) -> None:
+        shutil.rmtree(self._versions_directory(novel_id, chapter_id).parent, ignore_errors=True)
+
+    def delete_novel(self, novel_id: NovelId) -> None:
+        shutil.rmtree(self._novel_directory(novel_id), ignore_errors=True)
 
     def _version_numbers(self, novel_id: NovelId, chapter_id: ChapterId) -> list[int]:
         version_directory = self._versions_directory(novel_id, chapter_id)
@@ -108,11 +122,12 @@ class FileContentStorage(ContentStoragePort):
         }
         return sorted(versions, reverse=True)
 
+    def _novel_directory(self, novel_id: NovelId) -> Path:
+        return self._root / "novels" / _encode_path_component(str(novel_id))
+
     def _versions_directory(self, novel_id: NovelId, chapter_id: ChapterId) -> Path:
         return (
-            self._root
-            / "novels"
-            / _encode_path_component(str(novel_id))
+            self._novel_directory(novel_id)
             / "chapters"
             / _encode_path_component(str(chapter_id))
             / "versions"

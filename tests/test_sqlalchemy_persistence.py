@@ -42,7 +42,8 @@ def test_schema_creates_only_the_service_owned_tables() -> None:
         "user_id", "novel_id", "created_at",
     }
     assert {column["name"] for column in inspect(engine).get_columns("chapters")} == {
-        "id", "novel_id", "title", "display_order", "status", "published_at",
+        "id", "novel_id", "title", "display_order", "status", "published_at", "created_at", "updated_at",
+        "last_published_at", "word_count", "published_version", "latest_version",
     }
     assert NovelRow.__table__.c.status.nullable is False
     assert LibraryEntryRow.__table__.c.novel_id.foreign_keys

@@ -52,6 +52,14 @@ CREATE TABLE IF NOT EXISTS chapters (
     display_order INTEGER NOT NULL,
     status VARCHAR(16) NOT NULL DEFAULT 'draft',
     published_at VARCHAR(64) NULL,
+    created_at VARCHAR(64) NULL,
+    updated_at VARCHAR(64) NULL,
+    last_published_at VARCHAR(64) NULL,
+    word_count INTEGER NOT NULL DEFAULT 0,
+    -- Most recently published body version (kept after unpublishing).
+    published_version INTEGER NULL,
+    -- Working-draft body version; 0 = no body, NULL = not yet reconciled.
+    latest_version INTEGER NULL,
     CONSTRAINT chapters_novel_order_unique UNIQUE (novel_id, display_order),
     CONSTRAINT chapters_status_check CHECK (status IN ('draft', 'published')),
     KEY chapters_novel_status_idx (novel_id, status),

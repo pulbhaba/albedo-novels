@@ -205,9 +205,22 @@ class LibraryNovel:
         return self.summary.novel
 
 
+DEFAULT_CHAPTER_TITLE = "Untitled chapter"
+
+
+def count_words(body: str) -> int:
+    """Count whitespace-separated words in a chapter body."""
+    return len(body.split())
+
+
 @dataclass(frozen=True)
 class ChapterContent:
-    """One immutable version of a chapter's large text body."""
+    """One version of a chapter's large text body.
+
+    A version is overwritten in place while it is an unpublished draft;
+    published versions are never changed. ``updated_at`` is the last save of
+    this version and ``created_at`` its first.
+    """
 
     novel_id: NovelId
     chapter_id: ChapterId
@@ -215,6 +228,11 @@ class ChapterContent:
     body: str
     created_at: str
     created_by: UserId
+    updated_at: str | None = None
+
+    @property
+    def saved_at(self) -> str:
+        return self.updated_at or self.created_at
 
     def metadata(self) -> "ChapterContentMetadata":
         return ChapterContentMetadata(
@@ -223,6 +241,7 @@ class ChapterContent:
             version=self.version,
             created_at=self.created_at,
             created_by=self.created_by,
+            updated_at=self.updated_at,
         )
 
 
@@ -233,11 +252,25 @@ class ChapterContentMetadata:
     version: int
     created_at: str
     created_by: UserId
+    updated_at: str | None = None
+
+    @property
+    def saved_at(self) -> str:
+        return self.updated_at or self.created_at
 
 
 @dataclass(frozen=True)
 class Chapter:
-    """Lightweight chapter navigation metadata, separate from its body."""
+    """Chapter metadata, separate from its versioned body.
+
+    ``title`` lives only here and is not versioned. ``latest_version`` is the
+    working draft's body version (0 means no stored body, i.e. empty).
+    ``published_version`` is the most recently published body version; it is
+    kept after unpublishing so that version stays immutable, and readers see
+    it only while ``status`` is published. ``latest_version`` is ``None`` for
+    rows written before versions were tracked, until they are reconciled with
+    content storage.
+    """
 
     novel_id: NovelId
     chapter_id: ChapterId
@@ -245,10 +278,49 @@ class Chapter:
     display_order: int
     status: ChapterStatus = ChapterStatus.DRAFT
     published_at: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+    last_published_at: str | None = None
+    word_count: int = 0
+    published_version: int | None = None
+    latest_version: int | None = None
 
     @property
     def is_published(self) -> bool:
         return self.status == ChapterStatus.PUBLISHED
 
+    @property
+    def needs_reconciliation(self) -> bool:
+        return self.latest_version is None
+
+    @property
+    def visible_published_version(self) -> int | None:
+        """The version readers see, or ``None`` while the chapter is a draft."""
+        return self.published_version if self.is_published else None
+
+    @property
+    def has_unpublished_changes(self) -> bool:
+        """A published chapter whose working draft differs from the published body."""
+        return self.is_published and (self.latest_version or 0) != self.published_version
+
+    @property
+    def draft_is_frozen(self) -> bool:
+        """Whether the next save must start a new version instead of overwriting.
+
+        True when there is no stored body yet or the latest version has been
+        published at some point.
+        """
+        return not self.latest_version or self.latest_version == self.published_version
+
     def publish(self, published_at: str | None = None) -> "Chapter":
-        return replace(self, status=ChapterStatus.PUBLISHED, published_at=published_at)
+        """Publish the working draft; ``publishedAt`` keeps the first publication."""
+        return replace(
+            self,
+            status=ChapterStatus.PUBLISHED,
+            published_at=self.published_at or published_at,
+            last_published_at=published_at,
+            published_version=self.latest_version or 0,
+        )
+
+    def unpublish(self, updated_at: str) -> "Chapter":
+        return replace(self, status=ChapterStatus.DRAFT, updated_at=updated_at)

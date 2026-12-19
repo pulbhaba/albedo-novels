@@ -14,6 +14,7 @@ from albedo_novels_infrastructure.persistence.sqlalchemy import (
     SqlAlchemyLibraryRepository,
     SqlAlchemyNovelQueries,
     SqlAlchemyNovelRepository,
+    TransactionalSessions,
 )
 from albedo_novels_infrastructure.persistence.in_memory import (
     InMemoryChapterRepository, InMemoryLibraryRepository, InMemoryNovelRepository,
@@ -38,4 +39,5 @@ __all__ = [
     "SqlAlchemyLibraryRepository",
     "SqlAlchemyChapterRepository",
     "SqlAlchemyNovelRepository",
+    "TransactionalSessions",
 ]

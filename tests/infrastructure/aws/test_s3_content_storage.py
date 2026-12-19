@@ -76,10 +76,19 @@ def _head_response() -> dict[str, object]:
     }
 
 
-def test_save_writes_one_immutable_version_with_author_and_timestamp_metadata() -> None:
+def test_save_writes_a_version_with_author_and_timestamp_metadata_and_may_replace_it() -> None:
     client = _client()
-    content = _content()
+    content = ChapterContent(
+        novel_id=NovelId("novel-1"),
+        chapter_id=ChapterId("chapter-1"),
+        version=1,
+        body="A chapter body",
+        created_at="2026-10-18T00:00:00+00:00",
+        created_by=UserId("author-1"),
+        updated_at="2026-10-19T00:00:00+00:00",
+    )
     stubber = Stubber(client)
+    # No IfNoneMatch: an unpublished draft version is overwritten in place.
     stubber.add_response(
         "put_object",
         {"ETag": '"stored-etag"'},
@@ -94,18 +103,56 @@ def test_save_writes_one_immutable_version_with_author_and_timestamp_metadata() 
                     "body": "A chapter body",
                     "createdAt": "2026-10-18T00:00:00+00:00",
                     "createdBy": "author-1",
+                    "updatedAt": "2026-10-19T00:00:00+00:00",
                 },
                 ensure_ascii=False,
                 separators=(",", ":"),
             ).encode("utf-8"),
             "ContentType": "application/json",
-            "Metadata": {"created-at": "MjAyNi0xMC0xOFQwMDowMDowMCswMDowMA==", "created-by": "YXV0aG9yLTE="},
-            "IfNoneMatch": "*",
+            "Metadata": {
+                "created-at": "MjAyNi0xMC0xOFQwMDowMDowMCswMDowMA==",
+                "created-by": "YXV0aG9yLTE=",
+                "updated-at": "MjAyNi0xMC0xOVQwMDowMDowMCswMDowMA==",
+            },
         },
     )
 
     with stubber:
         assert S3ContentStorage(BUCKET, client).save(content) == content
+
+
+def test_delete_chapter_and_novel_remove_every_object_under_their_prefix() -> None:
+    client = _client()
+    stubber = Stubber(client)
+    chapter_prefix = "novels/novel-1/chapters/chapter-1/versions/"
+    stubber.add_response("list_objects_v2", _list_response([1, 2]), {"Bucket": BUCKET, "Prefix": chapter_prefix})
+    stubber.add_response(
+        "delete_objects",
+        {"Deleted": [{"Key": _key(1)}, {"Key": _key(2)}]},
+        {"Bucket": BUCKET, "Delete": {"Objects": [{"Key": _key(1)}, {"Key": _key(2)}], "Quiet": True}},
+    )
+    stubber.add_response(
+        "list_objects_v2",
+        {**_list_response([3]), "Prefix": "novels/novel-1/"},
+        {"Bucket": BUCKET, "Prefix": "novels/novel-1/"},
+    )
+    stubber.add_response(
+        "delete_objects",
+        {"Deleted": [{"Key": _key(3)}]},
+        {"Bucket": BUCKET, "Delete": {"Objects": [{"Key": _key(3)}], "Quiet": True}},
+    )
+    stubber.add_response(
+        "list_objects_v2",
+        {**_list_response([]), "Prefix": "novels/empty/"},
+        {"Bucket": BUCKET, "Prefix": "novels/empty/"},
+    )
+
+    storage = S3ContentStorage(BUCKET, client)
+    with stubber:
+        storage.delete_chapter(NovelId("novel-1"), ChapterId("chapter-1"))
+        storage.delete_novel(NovelId("novel-1"))
+        storage.delete_novel(NovelId("empty"))
+        stubber.assert_no_pending_responses()
 
 
 def test_get_latest_reads_highest_version_using_numeric_order() -> None:
@@ -150,6 +197,9 @@ def test_list_versions_returns_metadata_newest_first() -> None:
     assert [item.version for item in versions] == [10, 2, 1]
     assert versions[0].created_at == "2026-10-18T00:00:00+00:00"
     assert versions[0].created_by == UserId("author-1")
+    # Objects written before drafts were tracked have no updated-at metadata.
+    assert versions[0].updated_at is None
+    assert versions[0].saved_at == versions[0].created_at
 
 
 def test_missing_content_returns_none_or_empty_list() -> None:
