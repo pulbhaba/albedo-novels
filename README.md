@@ -104,6 +104,27 @@ dependencies are not installed into the Lambda artifact. Set `PYTHON_BIN` to
 choose the interpreter used for staging, for example
 `PYTHON_BIN=.venv/bin/python ./scripts/build_lambda.sh`.
 
+## Release artifacts
+
+Published releases use semver tags `vMAJOR.MINOR.PATCH` that match the
+`[project].version` value in `pyproject.toml`. Pushing a matching tag runs the
+test suite, builds the Lambda package and an installable server wheel, and
+publishes these GitHub Release assets:
+
+- `albedo_novel_service-<version>-py3-none-any.whl` plus `.sha256` — the
+  production FastAPI server package. Installing it with the `[local]` extra
+  provides the HTTP server used by the shared Compose stack.
+- `albedo-novels-lambda-<tag>.zip` plus `.sha256` — the AWS Lambda package.
+
+Verify a downloaded asset from the release directory with:
+
+```bash
+sha256sum -c albedo_novel_service-0.1.0-py3-none-any.whl.sha256
+```
+
+The home-server production Compose stack pins a release tag and installs the
+published wheel inside the novels container image.
+
 ## Local Development
 
 ```bash
