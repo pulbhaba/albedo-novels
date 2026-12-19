@@ -4,7 +4,21 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterable
 
-from albedo_novels_core.domain.models import Novel, NovelId, NovelStatus, UserId
+from albedo_novels_core.domain.models import (
+    Chapter,
+    ChapterContent,
+    ChapterId,
+    ChapterStatus,
+    Novel,
+    NovelId,
+    NovelStatus,
+    UserId,
+)
+from albedo_novels_infrastructure.persistence.in_memory import (
+    InMemoryChapterRepository,
+    InMemoryContentStorage,
+    ensure_unique_isbn,
+)
 
 
 @dataclass(frozen=True)
@@ -44,6 +58,7 @@ class SeededNovelDao:
         self._novels = _ordered([_materialise(seed) for seed in (seeds if seeds is not None else DEFAULT_SEED)])
 
     def save(self, novel: Novel) -> Novel:
+        ensure_unique_isbn(novel, self._novels)
         self._novels = _ordered([existing for existing in self._novels if existing.id != novel.id] + [novel])
         return novel
 
@@ -69,3 +84,34 @@ def _ordered(novels: Iterable[Novel]) -> list[Novel]:
 
 
 dao_test = SeededNovelDao
+
+
+def seeded_chapter_id(novel_id: str) -> ChapterId:
+    """Return the unique ID of the first seeded chapter of a seeded novel."""
+    return ChapterId(f"{novel_id}-chapter-1")
+
+
+def seeded_chapters() -> InMemoryChapterRepository:
+    """One published opening chapter for every published seeded novel."""
+    return InMemoryChapterRepository(
+        Chapter(NovelId(seed.id), seeded_chapter_id(seed.id), "Chapter 1", 1, ChapterStatus.PUBLISHED)
+        for seed in DEFAULT_SEED
+        if seed.status == NovelStatus.PUBLISHED
+    )
+
+
+def seeded_content() -> InMemoryContentStorage:
+    """Content for every seeded published chapter so seeded reads succeed."""
+    storage = InMemoryContentStorage()
+    for seed in DEFAULT_SEED:
+        if seed.status != NovelStatus.PUBLISHED:
+            continue
+        storage.save(ChapterContent(
+            novel_id=NovelId(seed.id),
+            chapter_id=seeded_chapter_id(seed.id),
+            version=1,
+            body=f"The opening chapter of {seed.title}.",
+            created_at=seed.updated_at,
+            created_by=UserId(seed.author_id),
+        ))
+    return storage

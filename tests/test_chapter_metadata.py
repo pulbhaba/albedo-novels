@@ -77,7 +77,7 @@ def test_chapter_listing_orders_metadata_by_display_order_then_id() -> None:
     chapters.save(Chapter(NovelId("novel-1"), ChapterId("chapter-b"), "Earlier B", 1, ChapterStatus.PUBLISHED))
     chapters.save(Chapter(NovelId("novel-1"), ChapterId("chapter-a"), "Earlier A", 1, ChapterStatus.PUBLISHED))
 
-    listed = use_cases.list_chapters(UserContext(UserId("reader-1")), NovelId("novel-1"))
+    listed = use_cases.list_chapters(UserContext(UserId("reader-1"), frozenset({"ROLE_USER"})), NovelId("novel-1"))
 
     assert [chapter.chapter_id for chapter in listed] == [
         ChapterId("chapter-a"),
@@ -91,33 +91,42 @@ def test_reader_chapter_listing_excludes_draft_chapters() -> None:
     chapters.save(Chapter(NovelId("novel-1"), ChapterId("published"), "Published", 1, ChapterStatus.PUBLISHED))
     chapters.save(Chapter(NovelId("novel-1"), ChapterId("draft"), "Draft", 2))
 
-    listed = use_cases.list_chapters(UserContext(UserId("reader-1")), NovelId("novel-1"))
+    listed = use_cases.list_chapters(UserContext(UserId("reader-1"), frozenset({"ROLE_USER"})), NovelId("novel-1"))
 
     assert [chapter.chapter_id for chapter in listed] == [ChapterId("published")]
 
 
-def test_metadata_creation_allows_owner_and_editor_but_forbids_other_users() -> None:
+def test_chapter_creation_requires_the_editor_role_and_novel_ownership() -> None:
     use_cases, _ = _use_cases()
 
     with pytest.raises(ForbiddenError):
-        use_cases.create_chapter(UserContext(UserId("reader-1")), NovelId("novel-1"), "Forbidden")
-
+        use_cases.create_chapter(UserContext(UserId("reader-1"), frozenset({"ROLE_USER"})), NovelId("novel-1"), "Forbidden")
     with pytest.raises(ForbiddenError):
-        use_cases.create_chapter(UserContext(UserId("author-1")), NovelId("novel-1"), "Reader owner")
+        use_cases.create_chapter(UserContext(UserId("author-1"), frozenset({"ROLE_USER"})), NovelId("novel-1"), "Reader owner")
+    with pytest.raises(ForbiddenError):
+        use_cases.create_chapter(UserContext(UserId("author-1"), frozenset({"ROLE_ADMIN"})), NovelId("novel-1"), "Admin owner")
 
-    editor = UserContext(UserId("editor-1"), frozenset({"ROLE_EDITOR"}))
-    assert use_cases.create_chapter(editor, NovelId("novel-1"), "Editorial note").display_order == 1
+    other_editor = UserContext(UserId("editor-2"), frozenset({"ROLE_EDITOR"}))
+    with pytest.raises(NotFoundError):
+        use_cases.create_chapter(other_editor, NovelId("novel-1"), "Not mine")
+    with pytest.raises(NotFoundError):
+        use_cases.list_manuscript_chapters(other_editor, NovelId("novel-1"))
+
+    owner = UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}))
+    assert use_cases.create_chapter(owner, NovelId("novel-1"), "Opening").display_order == 1
 
 
 def test_listing_enforces_novel_read_access_and_missing_novels_return_not_found() -> None:
     use_cases, _ = _use_cases()
 
     with pytest.raises(NotFoundError):
-        use_cases.list_chapters(UserContext(UserId("reader-1")), NovelId("novel-1"))
+        use_cases.list_chapters(UserContext(UserId("reader-1"), frozenset({"ROLE_USER"})), NovelId("novel-1"))
     with pytest.raises(NotFoundError):
-        use_cases.list_chapters(UserContext(UserId("author-1")), NovelId("missing"))
+        use_cases.list_chapters(UserContext(UserId("author-1"), frozenset({"ROLE_USER"})), NovelId("missing"))
     with pytest.raises(NotFoundError):
-        use_cases.create_chapter(UserContext(UserId("admin-1"), frozenset({"ROLE_ADMIN"})), NovelId("missing"), "Title")
+        use_cases.create_chapter(UserContext(UserId("editor-1"), frozenset({"ROLE_EDITOR"})), NovelId("missing"), "Title")
+    with pytest.raises(ForbiddenError):
+        use_cases.list_chapters(UserContext(UserId("editor-1"), frozenset({"ROLE_EDITOR"})), NovelId("novel-1"))
 
 
 def test_editor_publishes_a_chapter_with_content_and_publishes_its_novel() -> None:
@@ -141,7 +150,7 @@ def test_editor_publishes_a_chapter_with_content_and_publishes_its_novel() -> No
         content=content,
         clock=FixedClock(),
     )
-    editor = UserContext(UserId("editor-1"), frozenset({"ROLE_EDITOR"}))
+    editor = UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}))
 
     published = use_cases.publish_chapter(editor, NovelId("novel-1"), ChapterId("chapter-1"))
 
@@ -169,12 +178,25 @@ def test_chapter_publication_requires_role_content_and_a_draft_transition() -> N
 
     with pytest.raises(ForbiddenError):
         use_cases.publish_chapter(
-            UserContext(UserId("reader-1")),
+            UserContext(UserId("reader-1"), frozenset({"ROLE_USER"})),
             NovelId("novel-1"),
             ChapterId("chapter-1"),
         )
 
-    editor = UserContext(UserId("editor-1"), frozenset({"ROLE_ADMIN"}))
+    with pytest.raises(ForbiddenError):
+        use_cases.publish_chapter(
+            UserContext(UserId("author-1"), frozenset({"ROLE_ADMIN"})),
+            NovelId("novel-1"),
+            ChapterId("chapter-1"),
+        )
+    with pytest.raises(NotFoundError):
+        use_cases.publish_chapter(
+            UserContext(UserId("editor-2"), frozenset({"ROLE_EDITOR"})),
+            NovelId("novel-1"),
+            ChapterId("chapter-1"),
+        )
+
+    editor = UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}))
     with pytest.raises(ConflictError, match="Save chapter content"):
         use_cases.publish_chapter(editor, NovelId("novel-1"), ChapterId("chapter-1"))
 

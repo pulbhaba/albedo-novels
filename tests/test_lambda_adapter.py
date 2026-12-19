@@ -10,7 +10,7 @@ from albedo_novels_core.domain.models import Chapter, ChapterId, ChapterStatus, 
 from albedo_novels_infrastructure.auth import AuthenticationError
 from albedo_novels_infrastructure.composition import build_http_strategies
 from albedo_novels_infrastructure.persistence.in_memory import InMemoryChapterRepository
-from albedo_novels_infrastructure.persistence.seeded_novel_dao import dao_test
+from albedo_novels_infrastructure.persistence.seeded_novel_dao import dao_test, seeded_chapters
 from albedo_novels_lambda.handler import lambda_handler
 
 
@@ -21,13 +21,7 @@ def auth_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AUTH_JWKS_URL", "https://auth.example.test/jwks")
     monkeypatch.setattr("albedo_novels_lambda.handler.build_mysql_http_strategies", build_http_strategies)
     monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_NOVELS", dao_test())
-    monkeypatch.setattr(
-        "albedo_novels_infrastructure.composition._LOCAL_CHAPTERS",
-        InMemoryChapterRepository(
-            Chapter(NovelId(f"novel-00{index}"), ChapterId("chapter-1"), "Chapter 1", 1, ChapterStatus.PUBLISHED)
-            for index in range(1, 4)
-        ),
-    )
+    monkeypatch.setattr("albedo_novels_infrastructure.composition._LOCAL_CHAPTERS", seeded_chapters())
 
 
 def _v2_event(
@@ -65,7 +59,7 @@ def _v1_event(
 def test_lambda_maps_api_gateway_v1_event_to_paginated_json_response() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=UserContext(UserId("viewer-1")),
+        return_value=UserContext(UserId("viewer-1"), frozenset({"ROLE_USER"})),
     ):
         response = lambda_handler(
             _v1_event(
@@ -101,7 +95,7 @@ def test_lambda_adds_cors_headers_for_configured_origin(monkeypatch: pytest.Monk
     monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://reader.example")
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=UserContext(UserId("viewer-1")),
+        return_value=UserContext(UserId("viewer-1"), frozenset({"ROLE_USER"})),
     ):
         response = lambda_handler(
             _v2_event(
@@ -136,6 +130,7 @@ def test_lambda_handles_allowed_cors_preflight_without_authentication(monkeypatc
     )
 
     assert response["statusCode"] == 204
+    assert response["body"] == ""
     assert response["headers"]["Access-Control-Allow-Origin"] == "https://reader.example"
     assert response["headers"]["Access-Control-Allow-Methods"] == "GET, POST, PATCH, PUT, DELETE, OPTIONS"
     assert response["headers"]["Access-Control-Allow-Headers"] == "Authorization, Content-Type"
@@ -156,7 +151,7 @@ def test_lambda_does_not_allow_unconfigured_cors_preflight(monkeypatch: pytest.M
 def test_lambda_maps_invalid_pagination_to_safe_defaults() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=UserContext(UserId("viewer-1")),
+        return_value=UserContext(UserId("viewer-1"), frozenset({"ROLE_USER"})),
     ):
         response = lambda_handler(
             _v2_event(

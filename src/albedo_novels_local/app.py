@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from albedo_novels_infrastructure.auth import JwtAuthenticator
 from albedo_novels_infrastructure.composition import build_local_http_strategies, configured_database_url
@@ -36,21 +36,23 @@ def _application() -> HttpApplication:
     return HttpApplication(JwtAuthenticator(), build_local_http_strategies())
 
 
-def _endpoint(route: Route):
-    async def handle(request: Request) -> JSONResponse:
+def _endpoint(route: Route | None):
+    async def handle(request: Request) -> Response:
         try:
             body = await request.json()
         except (ValueError, UnicodeDecodeError):
             body = None
         shared_request = HttpRequest(
-            method=route.method,
+            method=route.method if route is not None else request.method,
             path=request.url.path,
             headers=dict(request.headers),
             query=dict(request.query_params),
-            path_params=dict(request.path_params),
+            path_params=dict(request.path_params) if route is not None else {},
             body=body,
         )
         response = _application().handle(shared_request)
+        if response.body is None:
+            return Response(status_code=response.status_code, headers=dict(response.headers))
         return JSONResponse(status_code=response.status_code, content=response.body, headers=dict(response.headers))
 
     return handle
@@ -60,3 +62,12 @@ def _endpoint(route: Route):
 # in albedo_novels_infrastructure.http.HttpApplication.
 for _route in ROUTES:
     app.add_api_route(_route.path, _endpoint(_route), methods=[_route.method])
+
+# Unknown paths and wrong methods go to the shared application, so both
+# adapters return the same 404 and 405 bodies.
+app.add_api_route(
+    "/{unmatched_path:path}",
+    _endpoint(None),
+    methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    include_in_schema=False,
+)

@@ -42,7 +42,11 @@ class ListNovelsStrategy:
     def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
         limit = _coerce_int(request.query.get("limit"), DEFAULT_LIMIT, maximum=MAX_LIMIT)
         offset = _coerce_int(request.query.get("offset"), 0, minimum=0)
-        page = self._use_cases.list_novels(ListNovelsQuery(limit=limit, offset=offset))
+        assert user is not None
+        try:
+            page = self._use_cases.list_novels(user, ListNovelsQuery(limit=limit, offset=offset))
+        except ForbiddenError as error:
+            return _error_response(403, "forbidden", error)
         return HttpResponse(
             200,
             {
@@ -94,6 +98,8 @@ class CreateNovelStrategy:
             )
         except ForbiddenError as error:
             return _error_response(403, "forbidden", error)
+        except ConflictError as error:
+            return _error_response(409, "conflict", error)
         return HttpResponse(201, novel_to_dict(novel))
 
 
@@ -169,8 +175,11 @@ class RemoveFavoriteStrategy:
 
     def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
         assert user is not None
-        self._use_cases.remove_favorite(user, NovelId(_novel_id(request, path_params)))
-        return HttpResponse(204, {})
+        try:
+            self._use_cases.remove_favorite(user, NovelId(_novel_id(request, path_params)))
+        except ForbiddenError as error:
+            return _error_response(403, "forbidden", error)
+        return HttpResponse(204, None)
 
 
 class ListLibraryStrategy:
@@ -179,10 +188,11 @@ class ListLibraryStrategy:
 
     def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
         assert user is not None
-        return HttpResponse(
-            200,
-            {"items": [library_novel_to_dict(item) for item in self._use_cases.list_library(user)]},
-        )
+        try:
+            items = self._use_cases.list_library(user)
+        except ForbiddenError as error:
+            return _error_response(403, "forbidden", error)
+        return HttpResponse(200, {"items": [library_novel_to_dict(item) for item in items]})
 
 
 class GetChapterStrategy:
@@ -432,10 +442,19 @@ def _create_novel_command(body: object) -> tuple[CreateNovelCommand | None, str 
         return None, "title is required and must be a non-empty string."
     if len(title) > 255:
         return None, "title must be 255 characters or fewer."
-    isbn = body.get("isbn")
-    if isbn is not None and (not isinstance(isbn, str) or not isbn.strip() or len(isbn) > 32):
-        return None, "isbn must be a non-empty string of 32 characters or fewer."
+    isbn, error = _optional_isbn(body.get("isbn"))
+    if error is not None:
+        return None, error
     return CreateNovelCommand(title=title, author_id=UserId(""), isbn=isbn), None
+
+
+def _optional_isbn(value: object) -> tuple[str | None, str | None]:
+    """ISBN is optional: null, absent, or blank means the novel has none."""
+    if value is None:
+        return None, None
+    if not isinstance(value, str) or len(value.strip()) > 32:
+        return None, "isbn must be null or a string of 32 characters or fewer."
+    return (value.strip() or None), None
 
 
 def _update_novel_command(body: object) -> tuple[UpdateNovelCommand | None, str | None]:
@@ -448,9 +467,9 @@ def _update_novel_command(body: object) -> tuple[UpdateNovelCommand | None, str 
         return None, "title must be a non-empty string."
     if isinstance(title, str) and len(title) > 255:
         return None, "title must be 255 characters or fewer."
-    isbn = body.get("isbn")
-    if "isbn" in body and isbn is not None and (not isinstance(isbn, str) or not isbn.strip() or len(isbn) > 32):
-        return None, "isbn must be null or a non-empty string of 32 characters or fewer."
+    isbn, error = _optional_isbn(body.get("isbn"))
+    if error is not None:
+        return None, error
     return UpdateNovelCommand(title=title, isbn=isbn, update_isbn="isbn" in body), None
 
 

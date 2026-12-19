@@ -6,8 +6,10 @@ from typing import Any
 
 from sqlalchemy import CheckConstraint, ForeignKey, Index, String, UniqueConstraint, create_engine, delete, func, inspect, select
 from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
+from albedo_novels_core.application.use_cases import DuplicateIsbnError
 from albedo_novels_core.domain.models import Chapter, ChapterId, ChapterStatus, LibraryEntry, Novel, NovelId, NovelStatus, UserId
 
 
@@ -99,12 +101,23 @@ class SqlAlchemyNovelRepository:
 
     def save(self, novel: Novel) -> Novel:
         with self._session_factory() as session:
+            if novel.isbn is not None and session.scalar(
+                select(NovelRow.id).where(NovelRow.isbn == novel.isbn, NovelRow.id != str(novel.id)).limit(1)
+            ) is not None:
+                raise DuplicateIsbnError(novel.isbn)
             row = session.get(NovelRow, str(novel.id))
             if row is None:
                 row = NovelRow(id=str(novel.id))
                 session.add(row)
             _copy_novel_to_row(novel, row)
-            session.commit()
+            try:
+                session.commit()
+            except IntegrityError as error:
+                # The ISBN is the only unique column besides the primary key,
+                # which is resolved above; a concurrent writer can still win
+                # the race between the check and the commit.
+                session.rollback()
+                raise DuplicateIsbnError(novel.isbn) from error
         return novel
 
     def get(self, novel_id: NovelId) -> Novel | None:
@@ -138,10 +151,12 @@ class SqlAlchemyLibraryRepository:
         self._session_factory = session_factory
 
     def save(self, entry: LibraryEntry) -> LibraryEntry:
+        """Add a favorite; repeating it keeps and returns the original entry."""
         with self._session_factory() as session:
             row = session.get(LibraryEntryRow, (str(entry.user_id), str(entry.novel_id)))
-            if row is None:
-                session.add(LibraryEntryRow(user_id=str(entry.user_id), novel_id=str(entry.novel_id), created_at=entry.created_at))
+            if row is not None:
+                return LibraryEntry(UserId(row.user_id), NovelId(row.novel_id), row.created_at)
+            session.add(LibraryEntryRow(user_id=str(entry.user_id), novel_id=str(entry.novel_id), created_at=entry.created_at))
             session.commit()
         return entry
 

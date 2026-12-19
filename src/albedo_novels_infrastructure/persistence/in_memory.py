@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+from albedo_novels_core.application.use_cases import DuplicateIsbnError
 from albedo_novels_core.domain.models import (
     ChapterContent,
     ChapterContentMetadata,
@@ -39,13 +40,19 @@ class InMemoryContentStorage:
 
 
 class InMemoryChapterRepository:
-    """Store chapter navigation metadata independently from chapter bodies."""
+    """Store chapter navigation metadata independently from chapter bodies.
+
+    Chapters are keyed by chapter ID alone, matching the SQL primary key, so a
+    chapter ID identifies exactly one chapter across all novels.
+    """
 
     def __init__(self, chapters: Iterable[Chapter] = ()) -> None:
-        self._chapters = {(chapter.novel_id, chapter.chapter_id): chapter for chapter in chapters}
+        self._chapters: dict[ChapterId, Chapter] = {}
+        for chapter in chapters:
+            self.save(chapter)
 
     def save(self, chapter: Chapter) -> Chapter:
-        self._chapters[(chapter.novel_id, chapter.chapter_id)] = chapter
+        self._chapters[chapter.chapter_id] = chapter
         return chapter
 
     def list_by_novel(self, novel_id: NovelId) -> list[Chapter]:
@@ -57,9 +64,12 @@ class InMemoryNovelRepository:
     """Store novel metadata in an isolated, deterministic in-memory store."""
 
     def __init__(self, novels: Iterable[Novel] = ()) -> None:
-        self._novels = {novel.id: novel for novel in novels}
+        self._novels: dict[NovelId, Novel] = {}
+        for novel in novels:
+            self.save(novel)
 
     def save(self, novel: Novel) -> Novel:
+        ensure_unique_isbn(novel, self._novels.values())
         self._novels[novel.id] = novel
         return novel
 
@@ -84,6 +94,14 @@ class InMemoryNovelRepository:
     def _ordered(novels: Iterable[Novel]) -> list[Novel]:
         by_id = sorted(novels, key=lambda novel: novel.id)
         return sorted(by_id, key=lambda novel: novel.created_at, reverse=True)
+
+
+def ensure_unique_isbn(novel: Novel, existing: Iterable[Novel]) -> None:
+    """Mirror the SQL unique ISBN constraint; novels without an ISBN never collide."""
+    if novel.isbn is None:
+        return
+    if any(other.id != novel.id and other.isbn == novel.isbn for other in existing):
+        raise DuplicateIsbnError(novel.isbn)
 
 
 class InMemoryLibraryRepository:

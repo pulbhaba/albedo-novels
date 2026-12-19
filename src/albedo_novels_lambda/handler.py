@@ -32,7 +32,7 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     response: HttpResponse | None = None
     try:
         if request.method == "OPTIONS":
-            response = HttpResponse(204, {}, cors_preflight_headers(request.headers))
+            response = HttpResponse(204, None, cors_preflight_headers(request.headers))
         else:
             response = _application().handle(request)
         return _lambda_response(response, request.headers)
@@ -81,12 +81,13 @@ def _application() -> HttpApplication:
 
 
 def _lambda_response(response: HttpResponse, request_headers: dict[str, str] | None = None) -> dict[str, Any]:
-    headers = {"Content-Type": "application/json", **response.headers}
+    headers = {"Content-Type": "application/json"} if response.body is not None else {}
+    headers.update(response.headers)
     headers.update(cors_headers(request_headers or {}))
     return {
         "statusCode": response.status_code,
         "headers": headers,
-        "body": json.dumps(response.body),
+        "body": json.dumps(response.body) if response.body is not None else "",
     }
 
 

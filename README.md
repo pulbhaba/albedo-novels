@@ -157,22 +157,49 @@ only when it has a published chapter. Hidden and missing novels both return
 `404`, so direct IDs do not reveal unpublished work, including from an owner or
 editor. Manuscript work uses the protected routes below.
 
+### Authorization
+
+Every route except `GET /health` requires a bearer token. Roles are
+independent permissions: no role implies another, so a person who both reads
+and writes needs both `ROLE_USER` and `ROLE_EDITOR`.
+
+| Role | Routes | Rights |
+| --- | --- | --- |
+| `ROLE_USER` | `/novels/**`, `/library/**` | Read the catalog, published novels and chapters; manage their own library |
+| `ROLE_EDITOR` | `/manuscripts/**` | Create novels and manage the novels and chapters they authored, including drafts |
+| `ROLE_ADMIN` | none yet | Administration only; grants no reader or writer rights |
+
+A token without the route's role receives `403 forbidden`, even when the caller
+authored the novel. Every `/manuscripts/{novelId}/**` operation also requires
+the caller to be the novel's author: another author's novel returns
+`404 not_found`, exactly like a missing one, so manuscript IDs do not reveal
+other writers' work.
+
+Errors use the body `{"error": "<code>", "message": "<text>"}`. Unknown paths
+return `404 not_found`; a known path with an unsupported method returns
+`405 method_not_allowed` with an `Allow` header. `204 No Content` responses have
+an empty body. Both the FastAPI and Lambda adapters return the same statuses
+and bodies.
+
 ### Manuscript operations
 
-All `/manuscripts` routes require authentication and either `ROLE_EDITOR` or
-`ROLE_ADMIN`; other signed-in users receive `403`. `GET /manuscripts` returns
-`limit`/`offset` metadata and only novels authored by the signed-in user. It
-includes drafts and books with published chapters.
+All `/manuscripts` routes require `ROLE_EDITOR`; other signed-in users receive
+`403`. `GET /manuscripts` returns `limit`/`offset` metadata and only novels
+authored by the signed-in user. It includes drafts and books with published
+chapters.
 
-The remaining manuscript routes are:
+The remaining manuscript routes act only on the caller's own novels; any other
+novel ID returns `404`:
 
 - `POST /manuscripts` validates a title and optional ISBN, creates a draft
-  owned by the signed-in editor or administrator, and returns `201`.
+  owned by the signed-in editor, and returns `201`. The ISBN may be absent,
+  `null`, or blank (stored as `null`); any number of novels may have no ISBN.
+  An ISBN already used by another novel returns `409 conflict`.
 - `GET /manuscripts/{novelId}` returns manuscript metadata without requiring it
   to be publicly visible.
 - `PATCH /manuscripts/{novelId}` updates the title and/or ISBN of an owned
-  draft. Another editor is forbidden from changing its metadata, published
-  novels return `409`, and invalid or empty updates return `400`.
+  draft. Published novels and ISBNs used by another novel return `409`, and
+  invalid or empty updates return `400`.
 - `GET` and `POST /manuscripts/{novelId}/chapters` list and create chapter
   metadata. New chapters are drafts in display order and all manuscript
   chapters are returned, including unpublished ones.
@@ -180,17 +207,17 @@ The remaining manuscript routes are:
   `/manuscripts/{novelId}/chapters/{chapterId}` read and version saved chapter
   content.
 - `POST /manuscripts/{novelId}/chapters/{chapterId}/publish` publishes that
-  chapter for editorial users.
+  chapter for its author.
 
 There is no whole-novel publish route. The public `/novels` API is read-only.
 
 ### Publishing workflow
 
-Publication is immediate and happens per chapter. Editors and administrators
-create a manuscript and its draft chapters, save chapter content, then publish
+Publication is immediate and happens per chapter. Editors create a manuscript and its draft chapters, save chapter content, then publish
 the chapter from its chapter record. Publishing requires content to exist and
 returns `409` for an empty or already-published chapter. A chapter is a
-one-way `draft` → `published` transition and `403` is returned for other roles.
+one-way `draft` → `published` transition; callers without `ROLE_EDITOR`
+receive `403` and other authors receive `404`.
 
 The first published chapter also changes its novel to `published`, which makes
 the book eligible for the common catalog. Later chapters publish independently.
@@ -199,9 +226,9 @@ publication states. Frontend clients place the publish action on the draft
 chapter card, refresh the chapter and parent book after success, and present
 `403` and `409` as authorization and stale-state errors respectively.
 
-The authenticated `PUT /library/{novelId}/favorite` endpoint adds a visible
+The library routes require `ROLE_USER`. `PUT /library/{novelId}/favorite` adds a visible
 published book to the current user's library. Repeating the request is idempotent and
-returns the existing favorite. The in-memory composition keeps favorites in
+returns the existing favorite with its original timestamp. The in-memory composition keeps favorites in
 memory; the MySQL composition uses the `library_entries` table. The authenticated
 `GET /library` endpoint returns the current user's readable favorites as
 `{"items":[{"novel": <novel representation>, "favoritedAt": <timestamp>}]}`.
@@ -219,12 +246,13 @@ in ascending display order. It returns only published chapters when the parent
 book is visible; readers never receive a draft chapter or a book that contains
 only drafts.
 
-The authenticated editor/admin `POST /manuscripts/{novelId}/chapters` endpoint
+The `POST /manuscripts/{novelId}/chapters` endpoint (author with `ROLE_EDITOR`)
 accepts `{"title":"..."}` and returns the created draft chapter with `201`;
 chapter IDs are stable and can be passed to the manuscript content routes.
 Titles must be non-empty strings of at most 255 characters. Hidden public
-books and chapters return `404`; inaccessible manuscript operations return
-`403`, and invalid titles return `400`.
+books and chapters return `404`; manuscript operations return `403` without
+`ROLE_EDITOR` and `404` for another author's novel, and invalid titles return
+`400`.
 
 Chapter bodies are kept behind a separate content storage port so they do not
 become part of the chapter metadata model. Tests and direct local runs without
@@ -238,14 +266,14 @@ versions in S3. These adapters support the same authenticated routes:
 - `GET /novels/{novelId}/chapters/{chapterId}/versions` returns version
   metadata, newest first.
 - `GET /manuscripts/{novelId}/chapters/{chapterId}` returns the latest
-  manuscript version for an editor or administrator.
+  manuscript version for the novel's author.
 - `PUT /manuscripts/{novelId}/chapters/{chapterId}` with `{"body": "..."}`
   creates the next immutable version and returns it.
 - `GET /manuscripts/{novelId}/chapters/{chapterId}/versions` returns manuscript
   version metadata, newest first.
 
-Published chapter content is readable by any authenticated reader when its
-book is visible; draft content is readable only through the editor/admin
+Published chapter content is readable by any `ROLE_USER` reader when its book
+is visible; draft content is readable only by its author through the
 manuscript path. Readers receive `404` for draft chapters and chapters of
 hidden books. S3 uses keys shaped like
 `novels/{novelId}/chapters/{chapterId}/versions/{version}.json`. Each object

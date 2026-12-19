@@ -1,8 +1,12 @@
 from __future__ import annotations
 
-from sqlalchemy import create_engine, inspect
-from sqlalchemy.orm import sessionmaker
+import dataclasses
 
+import pytest
+from sqlalchemy import create_engine, inspect
+from sqlalchemy.orm import Session, sessionmaker
+
+from albedo_novels_core.application import DuplicateIsbnError
 from albedo_novels_core.domain.models import Chapter, ChapterId, ChapterStatus, LibraryEntry, Novel, NovelId, NovelStatus, UserId
 from albedo_novels_infrastructure.persistence.sqlalchemy import (
     Base,
@@ -118,3 +122,56 @@ def test_sqlalchemy_library_repository_counts_favorites_per_novel() -> None:
 
     assert library.count_by_novel(NovelId("novel-1")) == 2
     assert library.count_by_novel(NovelId("novel-2")) == 0
+
+
+def _draft(novel_id: str, isbn: str | None = None) -> Novel:
+    return Novel(
+        id=NovelId(novel_id),
+        title=novel_id,
+        author_id=UserId("author-1"),
+        status=NovelStatus.DRAFT,
+        created_at="2026-08-01T00:00:00+00:00",
+        updated_at="2026-08-01T00:00:00+00:00",
+        isbn=isbn,
+    )
+
+
+def test_sqlalchemy_novel_repository_reports_duplicate_isbn_as_conflict() -> None:
+    novels, _, _ = _repositories()
+    novels.save(_draft("novel-1", "978-1"))
+    novels.save(_draft("novel-2"))
+    novels.save(_draft("novel-3"))
+
+    with pytest.raises(DuplicateIsbnError):
+        novels.save(_draft("novel-4", "978-1"))
+    with pytest.raises(DuplicateIsbnError):
+        novels.save(dataclasses.replace(_draft("novel-2"), isbn="978-1"))
+
+    assert novels.get(NovelId("novel-4")) is None
+    assert novels.get(NovelId("novel-2")).isbn is None
+    assert novels.save(dataclasses.replace(_draft("novel-1", "978-1"), title="Renamed")).title == "Renamed"
+    assert novels.count_all() == 3
+
+
+def test_sqlalchemy_novel_repository_maps_a_racing_isbn_constraint_to_conflict() -> None:
+    novels, _, _ = _repositories()
+    novels.save(_draft("novel-1", "978-1"))
+
+    # Simulate a concurrent writer: the pre-check sees no conflict, the commit does.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Session, "scalar", lambda self, *args, **kwargs: None)
+        with pytest.raises(DuplicateIsbnError):
+            novels.save(_draft("novel-2", "978-1"))
+
+    assert novels.get(NovelId("novel-2")) is None
+
+
+def test_sqlalchemy_library_repository_keeps_the_original_favorite_timestamp() -> None:
+    novels, library, _ = _repositories()
+    novels.save(_draft("novel-1"))
+    first = LibraryEntry(UserId("reader-1"), NovelId("novel-1"), "2026-08-01T00:00:00+00:00")
+    repeat = LibraryEntry(UserId("reader-1"), NovelId("novel-1"), "2026-09-01T00:00:00+00:00")
+
+    assert library.save(first) == first
+    assert library.save(repeat) == first
+    assert library.list_by_user(UserId("reader-1")) == [first]

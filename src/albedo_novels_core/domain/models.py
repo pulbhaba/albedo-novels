@@ -20,15 +20,34 @@ class ChapterStatus(StrEnum):
     PUBLISHED = "published"
 
 
+ROLE_USER = "ROLE_USER"
+ROLE_EDITOR = "ROLE_EDITOR"
+ROLE_ADMIN = "ROLE_ADMIN"
+
+
 @dataclass(frozen=True)
 class UserContext:
+    """The authenticated caller.
+
+    Roles are independent permissions; no role implies another. A reader
+    needs ``ROLE_USER``, a writer needs ``ROLE_EDITOR``, and ``ROLE_ADMIN``
+    grants administration only.
+    """
+
     user_id: UserId
     roles: frozenset[str] = field(default_factory=frozenset)
     claims: Mapping[str, Any] = field(default_factory=dict)
 
+    def has_role(self, role: str) -> bool:
+        return role in self.roles
+
     @property
-    def can_publish(self) -> bool:
-        return bool({"ROLE_EDITOR", "ROLE_ADMIN"} & self.roles)
+    def is_reader(self) -> bool:
+        return self.has_role(ROLE_USER)
+
+    @property
+    def is_editor(self) -> bool:
+        return self.has_role(ROLE_EDITOR)
 
 
 @dataclass(frozen=True)
@@ -64,13 +83,6 @@ class Novel:
             isbn=isbn,
             updated_at=updated_at,
             last_modified_user_id=last_modified_user_id,
-        )
-
-    def is_readable_by(self, user: UserContext) -> bool:
-        return (
-            self.status == NovelStatus.PUBLISHED
-            or self.author_id == user.user_id
-            or user.can_publish
         )
 
 
