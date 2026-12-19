@@ -176,6 +176,7 @@ Every novel response uses these fields. Reader views (`/novels`,
 | --- | --- | --- |
 | `chapterCount` | integer | All chapters |
 | `draftChapterCount` | integer | Unpublished chapters |
+| `moderation` | object or `null` | `null` unless an administrator took the novel down; then `{"state": "taken_down", "reason": string, "at": ISO-8601 string}` (see [Administration](#administration)) |
 
 Counts are computed with aggregate SQL queries, not per novel.
 
@@ -183,12 +184,13 @@ Counts are computed with aggregate SQL queries, not per novel.
 
 `GET /novels` (`ROLE_USER`) returns `{"items": [<novel>], "total", "limit",
 "offset"}` for published novels with at least one published chapter. Draft
-books and published books without a published chapter are never listed.
+books, published books without a published chapter, and books taken down by
+an administrator are never listed.
 
 | Parameter | Values | Default |
 | --- | --- | --- |
 | `q` | Case-insensitive substring of the title, author name, or any tag; at most 100 characters; blank is ignored | none |
-| `genre` | A genre slug from `GET /genres` | none |
+| `genre` | A genre slug; retired genres are accepted (their novels keep them) | none |
 | `status` | `ongoing`, `completed`, or `hiatus` (the completion status) | none |
 | `sort` | `updated` (latest chapter publication, newest first), `popular` (favorite count, highest first), `new` (first chapter publication, then creation, newest first), `title` (case-insensitive A–Z) | `updated` |
 | `limit` | Integer 1–100 | 20 |
@@ -206,11 +208,13 @@ alone adds two fields for the caller: `inLibrary` (boolean, whether the caller
 favorited the novel) and `progress` (the caller's
 [reading progress](#reading-progress) or `null`).
 
-`GET /genres` returns the allowed genres for any signed-in user, whatever their
-roles: `{"items": [{"slug": "fantasy", "name": "Fantasy"}, ...]}`. The list
-starts as fantasy, sci-fi, romance, mystery, thriller, horror, adventure,
-action, comedy, drama, slice-of-life, historical, litrpg, cultivation,
-school-life, isekai, poetry, and non-fiction.
+`GET /genres` returns the assignable genres for any signed-in user, whatever
+their roles: `{"items": [{"slug": "fantasy", "name": "Fantasy"}, ...]}`, in
+display order. Retired genres are left out. The list starts as fantasy,
+sci-fi, romance, mystery, thriller, horror, adventure, action, comedy, drama,
+slice-of-life, historical, litrpg, cultivation, school-life, isekai, poetry,
+and non-fiction; administrators add, rename, and retire genres (see
+[Administration](#administration)).
 
 ### Authorization
 
@@ -222,7 +226,7 @@ and writes needs both `ROLE_USER` and `ROLE_EDITOR`.
 | --- | --- | --- |
 | `ROLE_USER` | `/novels/**`, `/library/**` | Read the catalog, published novels and chapters; manage their own library and reading progress |
 | `ROLE_EDITOR` | `/manuscripts/**` | Create novels and manage the novels and chapters they authored, including drafts |
-| `ROLE_ADMIN` | none yet | Administration only; grants no reader or writer rights |
+| `ROLE_ADMIN` | `/moderation/**` | Take published novels down and restore them, read their published chapters, and manage genres; grants no reader or writer rights and never shows drafts |
 
 A token without the route's role receives `403 forbidden`, even when the caller
 authored the novel. Every `/manuscripts/{novelId}/**` operation also requires
@@ -255,7 +259,9 @@ novel ID returns `404`:
 - `POST /manuscripts` creates a draft owned by the signed-in editor and
   returns `201` with the manuscript view. The body requires `title` and accepts
   `isbn`, `synopsis`, `coverUrl`, `genres`, `tags`, and `completionStatus`
-  (rules in the table above; omitted fields take their defaults). The ISBN may
+  (rules in the table above; omitted fields take their defaults). Genres must
+  be listed by `GET /genres`; a retired genre returns `400` with `field`
+  `genres`. The ISBN may
   be absent, `null`, or blank (stored as `null`); any number of novels may have
   no ISBN. ISBNs are stored without hyphens or spaces and with an upper-case
   `X` check digit, so `0-306-40615-x` and `030640615X` are the same ISBN.
@@ -266,7 +272,9 @@ novel ID returns `404`:
   `coverUrl`, `genres`, `tags`, and `completionStatus`, before or after
   publication. Fields absent from the body are kept; `null` clears `isbn`,
   `coverUrl`, and `synopsis`, and `[]` or `null` clears `genres` and `tags`
-  (the lists are replaced, not merged). `status` is not editable: a body
+  (the lists are replaced, not merged). New genres must not be retired; a
+  genre the novel already has stays allowed after it is retired, so the
+  current list can be sent back unchanged. `status` is not editable: a body
   containing it returns `400` with `field` `status`. A body without any
   updatable field returns `400` with `field` `body`; an ISBN used by another
   novel returns `409`. The author name is refreshed from the token.
@@ -382,7 +390,11 @@ input returns `400 {"error":"validation_error","message":"...","field":"..."}`.
   chapter with `hasUnpublishedChanges`, this publishes the changes ("Publish
   changes"). With nothing pending it is a no-op returning `200`. Sets
   `publishedAt` on the first publication and `lastPublishedAt` every time; the
-  chapter and novel updates are written in one transaction.
+  chapter and novel updates are written in one transaction. While the novel
+  is taken down by an administrator, publishing (a draft or pending changes)
+  returns `409 conflict` with a message saying so; editing, saving drafts,
+  and unpublishing still work, and publishing works again once the novel is
+  restored.
 - **Unpublish:** sets `status` to `draft` and `publishedVersion` to `null`;
   the content and history are kept and readers get `404`. Unpublishing a draft
   is a no-op returning `200`. Editing after unpublishing starts a new version,
@@ -436,6 +448,9 @@ others. Numbers follow reorder, publish, unpublish, and delete immediately.
 Version history is available only to the author (the public
 `/novels/{novelId}/chapters/{chapterId}/versions` route was removed).
 
+Chapters of a novel taken down by an administrator return `404` on both
+routes, like chapters of any hidden book.
+
 #### Reading progress
 
 Each reader has at most one reading position per novel, stored on the server
@@ -488,13 +503,110 @@ bucket uses a customer-managed KMS key, grant the Lambda role
 `kms:GenerateDataKey` for writes and `kms:Decrypt` for reads, scoped to that
 key.
 
+### Administration
+
+All `/moderation` routes require `ROLE_ADMIN`; every other caller (readers,
+editors, both) receives `403 forbidden`, checked before the request is
+validated. `ROLE_ADMIN` grants nothing else in this service. Administrators
+see novels that have been published at least once (novel `status`
+`published`, whether taken down or not) and only their metadata and
+published chapters: draft-only novels return `404`, and draft chapters,
+draft bodies, and unpublished edits are never returned. Reads never write.
+
+| Route | Request | Success |
+| --- | --- | --- |
+| `GET /moderation/novels` | query `q`, `state`, `limit`, `offset` | `200 {"items":[moderated novel…],"total","limit","offset"}` |
+| `GET /moderation/novels/{novelId}` | – | `200` moderated novel plus `chapters` |
+| `GET /moderation/novels/{novelId}/chapters/{chapterId}` | – | `200` published chapter content |
+| `POST /moderation/novels/{novelId}/takedown` | `{"reason": string}` | `200` moderated novel |
+| `POST /moderation/novels/{novelId}/restore` | – | `200` moderated novel |
+| `GET /moderation/genres` | – | `200 {"items":[genre…]}` |
+| `POST /moderation/genres` | `{"slug": string, "name": string}` | `201` genre |
+| `PATCH /moderation/genres/{slug}` | `{"name"?: string, "retired"?: boolean}` | `200` genre |
+
+**Moderated novel:** the [reader novel fields](#novel-representation) (`id`,
+`title`, `authorId`, `authorName`, `isbn`, `status` (always `published`),
+`createdAt`, `updatedAt`, `synopsis`, `coverUrl`, `genres`, `tags`,
+`completionStatus`, `publishedChapterCount`, `latestChapterPublishedAt`,
+`favoriteCount`) plus `moderation`:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `moderation.state` | `"published"` or `"taken_down"` | Whether readers can see the novel (subject to having a published chapter) |
+| `moderation.reason` | string or `null` | The takedown reason while taken down, else `null` |
+| `moderation.at` | ISO-8601 string or `null` | Time of the last takedown or restore; `null` if no administrator has acted |
+| `moderation.by` | string or `null` | Token subject of the administrator who acted last |
+
+`GET /moderation/novels/{novelId}` adds `chapters`: the published chapters in
+reading order, each `{"number", "chapterId", "title", "publishedAt",
+"lastPublishedAt"}` (numbers as for readers). `GET
+/moderation/novels/{novelId}/chapters/{chapterId}` returns the same body as
+the reader chapter content (`novelId`, `novelTitle`, `chapterId`, `title`,
+`displayOrder`, `number`, `totalPublishedChapters`, `previousChapterId`,
+`nextChapterId`, `version`, `publishedAt`, `lastPublishedAt`, `wordCount`,
+`body`), also while the novel is taken down; a draft or unknown chapter
+returns `404`.
+
+**List parameters** (invalid values return `400 validation_error` naming the
+parameter):
+
+| Parameter | Values | Default |
+| --- | --- | --- |
+| `q` | Case-insensitive substring of the title or author name, or an exact novel ID or author ID; at most 100 characters; blank is ignored | none |
+| `state` | `published` or `taken_down` (`moderation.state`) | both |
+| `limit` | Integer 1–100 | 20 |
+| `offset` | Integer 0–100000 | 0 |
+
+Items are ordered by `updatedAt`, newest first, then by ID.
+
+**Takedown and restore.** `reason` is required, trimmed, 1–500 characters;
+line breaks and tabs are allowed, other control and format characters are not
+(`400` with `field: reason`; a non-object body gives `field: body`). Taking
+down a novel that is already taken down replaces the reason, administrator,
+and time. Restoring clears the reason and records the restoring administrator
+and time; restoring a novel that is not taken down changes nothing and
+returns `200`. A draft-only or unknown novel returns `404`.
+
+While a novel is taken down:
+
+- Readers get `404` from `GET /novels/{novelId}`, its chapter list and chapter
+  content, `GET`/`PUT /novels/{novelId}/progress`, and
+  `PUT /library/{novelId}/favorite`; the catalog and `GET /library` leave it
+  out (and unread counts skip it). `DELETE /library/{novelId}/favorite` still
+  works. Favorites, reading progress, chapters, and content are kept, so a
+  restore brings everything back as it was.
+- Its author still sees it in `/manuscripts` with `moderation`
+  `{"state":"taken_down","reason","at"}` (without the administrator's
+  identity) and can edit metadata and chapters, but publishing a chapter or
+  its changes returns `409 conflict` until the novel is restored.
+
+**Genre:** `{"slug", "name", "retired": boolean, "novelCount": integer}`;
+`novelCount` counts novels of any status classified under the genre.
+`GET /moderation/genres` lists every genre, retired ones included, in display
+order. `POST` appends a genre at the end:
+
+- `slug`: lower-case letters and digits in words joined by single hyphens
+  (`^[a-z0-9]+(-[a-z0-9]+)*$`), at most 40 characters (`field: slug`). A slug
+  that already exists returns `409 conflict`. Slugs never change.
+- `name`: whitespace trimmed and collapsed, 1–60 characters, no control or
+  format characters (`field: name`).
+
+`PATCH /moderation/genres/{slug}` changes `name` and/or `retired`; a body
+with neither returns `field: body`, a `slug` field returns `field: slug`, and
+a non-boolean `retired` returns `field: retired`. An unknown slug returns
+`404`. A retired genre disappears from `GET /genres` and cannot be newly
+assigned to a novel, but novels that have it keep it, authors may resubmit
+it, and the catalog `genre` filter still accepts it. Setting `retired` to
+`false` brings it back.
+
 ## SQLAlchemy persistence
 
 Novel persistence stores lightweight metadata only. The `novels` table holds
 the title, author ID and name, publication and completion status, ISBN,
-synopsis, cover URL, timestamps, and last modifier; `novel_genres` and
-`novel_tags` hold the ordered genre slugs and tags; `genres` holds the allowed
-genres; the `chapters` table holds chapter IDs, titles, display order,
+synopsis, cover URL, timestamps, last modifier, and the latest administrator
+decision (moderation state, reason, administrator, time); `novel_genres` and
+`novel_tags` hold the ordered genre slugs and tags; `genres` holds the genres
+and whether each is retired; the `chapters` table holds chapter IDs, titles, display order,
 publication status and times, word count, and the latest and published body
 versions; `reading_progress` holds each reader's chapter and scroll position
 per novel. Chapter bodies and cover images
@@ -526,6 +638,7 @@ edited; schema changes add a new migration.
 | `0006` | Add chapter `created_at` (backfilled from the novel's `created_at`), `updated_at` (backfilled from `published_at`, else the novel's `updated_at`), `last_published_at` (backfilled from `published_at` for published chapters), `word_count` (default `0`), `published_version`, and `latest_version` |
 | `0007` | Create `reading_progress` (`user_id`, `novel_id`, `chapter_id`, `position` double, `updated_at`; primary key `user_id, novel_id`; foreign keys to `novels` and `chapters` with `ON DELETE CASCADE`; indexes on `novel_id` and `chapter_id`) |
 | `0008` | Add `chapters.published_word_count` (words in the published body, used by reader views; `NULL` while a draft). Backfilled from `word_count` for published chapters without unpublished changes; the remaining published chapters are backfilled from content storage after migrating (see below) |
+| `0009` | Add novel `moderation_state` (default `published`, so every existing novel stays visible), `moderation_reason`, `moderated_by`, `moderated_at`, and an index on `moderation_state`; add `genres.retired` (default false). On MySQL, widen `genres.slug` and `novel_genres.genre_slug` from 32 to 40 characters (the foreign key is dropped for the change and re-created) |
 
 Migration `0006` cannot read chapter bodies, which live in content storage, so
 it leaves `latest_version` `NULL` for existing chapters. A backfill then sets
