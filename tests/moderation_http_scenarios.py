@@ -25,7 +25,7 @@ FIRST = "novel-001-chapter-1"
 MODERATION_FIELDS = {"state", "reason", "at", "by"}
 MODERATED_NOVEL_FIELDS = {
     "id", "title", "authorId", "authorName", "isbn", "status", "createdAt", "updatedAt",
-    "synopsis", "coverUrl", "genres", "tags", "completionStatus",
+    "synopsis", "coverUrl", "coverImageUrl", "genres", "tags", "completionStatus",
     "publishedChapterCount", "latestChapterPublishedAt", "favoriteCount", "moderation",
 }
 MODERATED_CHAPTER_FIELDS = {"number", "chapterId", "title", "publishedAt", "lastPublishedAt"}

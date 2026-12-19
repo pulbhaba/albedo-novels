@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, Callable, Mapping
+from urllib.parse import quote
 
 import re
 
@@ -8,6 +9,8 @@ from albedo_novels_core.application import (
     ChapterContentUseCases,
     ChapterMetadataUseCases,
     ConflictError,
+    CoverFile,
+    CoverUseCases,
     CreateNovelCommand,
     ForbiddenError,
     ListNovelsQuery,
@@ -20,6 +23,7 @@ from albedo_novels_core.application import (
     UpdateNovelCommand,
 )
 from albedo_novels_core.application.use_cases import ChapterDraft, ModeratedNovel, PublishedChapter
+from albedo_novels_core.domain.cover import CoverTooLargeError, UnsupportedCoverTypeError
 from albedo_novels_core.domain.catalog import DEFAULT_CATALOG_SORT, MAX_CATALOG_QUERY_LENGTH, CatalogSort
 from albedo_novels_core.domain.metadata import (
     ValidationError,
@@ -40,6 +44,7 @@ from albedo_novels_core.domain.models import (
     ChapterContentMetadata,
     ChapterId,
     CompletionStatus,
+    CoverImage,
     Genre,
     GenreUsage,
     LatestChapter,
@@ -266,6 +271,10 @@ class UseCaseStrategy:
         assert user is not None
         try:
             return self._action(request, user, path_params)
+        except CoverTooLargeError as error:
+            return _field_error(error, 413, "payload_too_large")
+        except UnsupportedCoverTypeError as error:
+            return _field_error(error, 415, "unsupported_media_type")
         except ValidationError as error:
             return _field_error(error)
         except NotFoundError as error:
@@ -422,11 +431,71 @@ def _moderation_strategies(moderation: ModerationUseCases) -> dict[str, RequestS
     return {name: UseCaseStrategy(action) for name, action in actions.items()}
 
 
+# Headers on every cover image response: the bytes are only ever an image.
+_IMAGE_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+    "Cross-Origin-Resource-Policy": "cross-origin",
+}
+PUBLIC_COVER_CACHE_CONTROL = "public, max-age=31536000, immutable"
+PRIVATE_COVER_CACHE_CONTROL = "private, no-cache"
+
+
+def _image_response(file: CoverFile, cache_control: str) -> HttpResponse:
+    return HttpResponse(
+        200,
+        None,
+        {"Content-Type": file.cover.media_type, "Cache-Control": cache_control, **_IMAGE_SECURITY_HEADERS},
+        content=file.data,
+    )
+
+
+class PublicCoverStrategy:
+    """The only unauthenticated data route: the current cover of a publicly visible novel.
+
+    Drafts, taken-down novels, replaced covers, and malformed names are all
+    the same 404, so the route reveals nothing about unpublished work.
+    """
+
+    def __init__(self, covers: CoverUseCases) -> None:
+        self._covers = covers
+
+    def handle(self, request: HttpRequest, user: UserContext | None, path_params: Mapping[str, str]) -> HttpResponse:
+        try:
+            file = self._covers.get_public(NovelId(path_params["novel_id"]), path_params["file_name"])
+        except NotFoundError as error:
+            return _error_response(404, "not_found", error)
+        return _image_response(file, PUBLIC_COVER_CACHE_CONTROL)
+
+
+def _cover_strategies(covers: CoverUseCases) -> dict[str, RequestStrategy]:
+    def get_cover(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+        return _image_response(covers.get_own(user, NovelId(params["novel_id"])), PRIVATE_COVER_CACHE_CONTROL)
+
+    def upload_cover(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+        summary = covers.upload(
+            user, NovelId(params["novel_id"]), request.header("Content-Type"), request.raw_body or b""
+        )
+        return HttpResponse(200, manuscript_to_dict(summary))
+
+    def remove_cover(request: HttpRequest, user: UserContext, params: Mapping[str, str]) -> HttpResponse:
+        covers.remove(user, NovelId(params["novel_id"]))
+        return HttpResponse(204, None)
+
+    return {
+        "get_public_cover": PublicCoverStrategy(covers),
+        "get_manuscript_cover": UseCaseStrategy(get_cover),
+        "upload_manuscript_cover": UseCaseStrategy(upload_cover),
+        "remove_manuscript_cover": UseCaseStrategy(remove_cover),
+    }
+
+
 def build_strategies(
     use_cases: NovelUseCases,
     content_use_cases: ChapterContentUseCases | None = None,
     chapter_use_cases: ChapterMetadataUseCases | None = None,
     moderation_use_cases: ModerationUseCases | None = None,
+    cover_use_cases: CoverUseCases | None = None,
 ) -> dict[str, RequestStrategy]:
     strategies: dict[str, RequestStrategy] = {
         "health": HealthStrategy(),
@@ -458,6 +527,8 @@ def build_strategies(
     strategies.update(_chapter_strategies(content_use_cases, chapter_use_cases))
     if moderation_use_cases is not None:
         strategies.update(_moderation_strategies(moderation_use_cases))
+    if cover_use_cases is not None:
+        strategies.update(_cover_strategies(cover_use_cases))
     return strategies
 
 
@@ -469,8 +540,8 @@ def _deleted(_: None) -> HttpResponse:
     return HttpResponse(204, None)
 
 
-def _field_error(error: ValidationError) -> HttpResponse:
-    return HttpResponse(400, {"error": "validation_error", "message": str(error), "field": error.field})
+def _field_error(error: ValidationError, status: int = 400, error_name: str = "validation_error") -> HttpResponse:
+    return HttpResponse(status, {"error": error_name, "message": str(error), "field": error.field})
 
 
 def _novel_id(request: HttpRequest, path_params: Mapping[str, str]) -> str:
@@ -505,6 +576,7 @@ def novel_to_dict(summary: NovelSummary) -> dict[str, Any]:
         "updatedAt": novel.updated_at,
         "synopsis": novel.synopsis,
         "coverUrl": novel.cover_url,
+        "coverImageUrl": cover_image_url(novel.id, novel.cover_image),
         "genres": list(novel.genres),
         "tags": list(novel.tags),
         "completionStatus": novel.completion_status.value,
@@ -512,6 +584,13 @@ def novel_to_dict(summary: NovelSummary) -> dict[str, Any]:
         "latestChapterPublishedAt": summary.stats.latest_chapter_published_at,
         "favoriteCount": summary.stats.favorite_count,
     }
+
+
+def cover_image_url(novel_id: NovelId, cover: CoverImage | None) -> str | None:
+    """The public, immutable path of an uploaded cover, relative to the service root."""
+    if cover is None:
+        return None
+    return f"/covers/{quote(str(novel_id), safe='')}/{cover.file_name}"
 
 
 def manuscript_to_dict(summary: NovelSummary) -> dict[str, Any]:

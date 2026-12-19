@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+import json
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -41,8 +42,9 @@ def _application() -> HttpApplication:
 
 def _endpoint(route: Route | None):
     async def handle(request: Request) -> Response:
+        raw_body = await request.body()
         try:
-            body = await request.json()
+            body = json.loads(raw_body) if raw_body else None
         except (ValueError, UnicodeDecodeError):
             body = None
         shared_request = HttpRequest(
@@ -52,8 +54,11 @@ def _endpoint(route: Route | None):
             query=dict(request.query_params),
             path_params=dict(request.path_params) if route is not None else {},
             body=body,
+            raw_body=raw_body,
         )
         response = _application().handle(shared_request)
+        if response.content is not None:
+            return Response(content=response.content, status_code=response.status_code, headers=dict(response.headers))
         if response.body is None:
             return Response(status_code=response.status_code, headers=dict(response.headers))
         return JSONResponse(status_code=response.status_code, content=response.body, headers=dict(response.headers))

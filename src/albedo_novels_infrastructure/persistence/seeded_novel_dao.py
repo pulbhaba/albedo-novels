@@ -9,6 +9,7 @@ from albedo_novels_core.domain.models import (
     ChapterContent,
     ChapterId,
     ChapterStatus,
+    CoverImage,
     Moderation,
     Novel,
     NovelId,
@@ -72,6 +73,12 @@ class SeededNovelDao:
         if novel is None:
             return False
         self._novels = [replace(item, moderation=moderation) if item.id == novel_id else item for item in self._novels]
+        return True
+
+    def set_cover_image(self, novel_id: NovelId, cover: CoverImage | None) -> bool:
+        if self.get(novel_id) is None:
+            return False
+        self._novels = [replace(item, cover_image=cover) if item.id == novel_id else item for item in self._novels]
         return True
 
     def get(self, novel_id: NovelId, for_update: bool = False) -> Novel | None:

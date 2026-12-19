@@ -22,15 +22,29 @@ class HttpRequest:
     query: Mapping[str, object] = field(default_factory=dict)
     path_params: Mapping[str, str] = field(default_factory=dict)
     body: object = None
+    # The undecoded request body, for routes that take binary content.
+    raw_body: bytes | None = None
+
+    def header(self, name: str) -> str | None:
+        """Case-insensitive header lookup."""
+        wanted = name.lower()
+        value = next((value for key, value in self.headers.items() if key.lower() == wanted), None)
+        return str(value) if value is not None else None
 
 
 @dataclass(frozen=True)
 class HttpResponse:
-    """A framework-neutral response; ``body`` is ``None`` when there is no content."""
+    """A framework-neutral response.
+
+    ``body`` is a JSON object, or ``None`` when there is no JSON content.
+    ``content`` carries a binary payload instead (``body`` is then ``None``
+    and ``headers`` name its ``Content-Type``).
+    """
 
     status_code: int
     body: dict[str, Any] | None
     headers: Mapping[str, str] = field(default_factory=dict)
+    content: bytes | None = None
 
 
 class RequestStrategy(Protocol):

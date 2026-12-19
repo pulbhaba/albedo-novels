@@ -38,6 +38,7 @@ def test_schema_creates_only_the_service_owned_tables() -> None:
         "id", "title", "author_id", "status", "created_at", "updated_at", "isbn", "last_modified_user_id",
         "synopsis", "cover_url", "completion_status", "author_name",
         "moderation_state", "moderation_reason", "moderated_by", "moderated_at",
+        "cover_image_hash", "cover_image_type",
     }
     assert {column["name"] for column in inspect(engine).get_columns("library_entries")} == {
         "user_id", "novel_id", "created_at",

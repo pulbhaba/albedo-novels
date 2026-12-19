@@ -21,6 +21,7 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         headers=_headers(event),
         query=_query(event),
         body=_body(event),
+        raw_body=_raw_body(event),
     )
     started = perf_counter()
     request_id = getattr(_context, "aws_request_id", None)
@@ -84,6 +85,13 @@ def _lambda_response(response: HttpResponse, request_headers: dict[str, str] | N
     headers = {"Content-Type": "application/json"} if response.body is not None else {}
     headers.update(response.headers)
     headers.update(cors_headers(request_headers or {}))
+    if response.content is not None:
+        return {
+            "statusCode": response.status_code,
+            "headers": headers,
+            "body": base64.b64encode(response.content).decode("ascii"),
+            "isBase64Encoded": True,
+        }
     return {
         "statusCode": response.status_code,
         "headers": headers,
@@ -107,6 +115,19 @@ def _headers(event: dict[str, Any]) -> dict[str, str]:
 
 def _query(event: dict[str, Any]) -> dict[str, str]:
     return {str(name): str(value) for name, value in (event.get("queryStringParameters") or {}).items()}
+
+
+def _raw_body(event: dict[str, Any]) -> bytes | None:
+    """The undecoded body; API Gateway base64-encodes binary payloads such as images."""
+    raw_body = event.get("body")
+    if raw_body in (None, ""):
+        return None
+    if event.get("isBase64Encoded"):
+        try:
+            return base64.b64decode(raw_body, validate=True)
+        except ValueError:
+            return None
+    return raw_body.encode("utf-8") if isinstance(raw_body, str) else None
 
 
 def _body(event: dict[str, Any]) -> object:

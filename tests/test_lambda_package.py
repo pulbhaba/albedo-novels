@@ -36,6 +36,7 @@ def test_lambda_package_contains_handler_and_runtime_dependencies(tmp_path: Path
         assert "boto3/__init__.py" in names
         assert "jwt/__init__.py" in names
         assert "sqlalchemy/__init__.py" in names
+        assert "PIL/__init__.py" in names
         assert not any(name.startswith(("fastapi/", "uvicorn/", "starlette/")) for name in names)
 
         archive.extractall(tmp_path / "runtime")

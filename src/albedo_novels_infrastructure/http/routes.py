@@ -19,6 +19,9 @@ class Route:
 # iterate this table; they do not implement endpoint behavior themselves.
 ROUTES: tuple[Route, ...] = (
     Route("GET", "/health", "health", False),
+    # Public so covers load in <img> tags; serves only covers of publicly
+    # visible novels. Every other route requires a bearer token.
+    Route("GET", "/covers/{novel_id}/{file_name}", "get_public_cover", False),
     Route("GET", "/genres", "list_genres", True),
     Route("GET", "/novels", "list_novels", True),
     Route("GET", "/novels/{novel_id}", "get_novel", True),
@@ -34,6 +37,9 @@ ROUTES: tuple[Route, ...] = (
     Route("GET", "/manuscripts/{novel_id}", "get_manuscript", True),
     Route("PATCH", "/manuscripts/{novel_id}", "update_manuscript", True),
     Route("DELETE", "/manuscripts/{novel_id}", "delete_manuscript", True),
+    Route("GET", "/manuscripts/{novel_id}/cover", "get_manuscript_cover", True),
+    Route("PUT", "/manuscripts/{novel_id}/cover", "upload_manuscript_cover", True),
+    Route("DELETE", "/manuscripts/{novel_id}/cover", "remove_manuscript_cover", True),
     Route("GET", "/manuscripts/{novel_id}/chapters", "list_manuscript_chapters", True),
     Route("POST", "/manuscripts/{novel_id}/chapters", "create_manuscript_chapter", True),
     # Must precede the {chapter_id} routes: matching is first-match in both adapters.

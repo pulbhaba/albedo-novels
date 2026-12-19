@@ -351,6 +351,12 @@ def _0009_moderation_and_genre_admin(connection: Connection) -> None:
         _widen_genre_slugs(connection)
 
 
+def _0010_cover_images(connection: Connection) -> None:
+    """The uploaded cover of a novel: the SHA-256 of the stored image and its media type."""
+    _add_column_if_missing(connection, "novels", "cover_image_hash", "VARCHAR(64)")
+    _add_column_if_missing(connection, "novels", "cover_image_type", "VARCHAR(32)")
+
+
 def _widen_genre_slugs(connection: Connection) -> None:
     inspector = inspect(connection)
     lengths = {
@@ -392,4 +398,5 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration("0007", "reading progress", _0007_reading_progress),
     Migration("0008", "published chapter word count", _0008_published_word_count),
     Migration("0009", "novel moderation and genre administration", _0009_moderation_and_genre_admin),
+    Migration("0010", "uploaded cover images", _0010_cover_images),
 )

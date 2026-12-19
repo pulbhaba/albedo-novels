@@ -11,6 +11,7 @@ from albedo_novels_core.domain.models import (
     ChapterContentMetadata,
     Chapter,
     ChapterId,
+    CoverImage,
     LibraryEntry,
     Moderation,
     Novel,
@@ -20,6 +21,29 @@ from albedo_novels_core.domain.models import (
     UserId,
     normalize_isbn,
 )
+
+
+class InMemoryCoverImageStorage:
+    """Store cover images in memory, keyed by novel and file name."""
+
+    def __init__(self) -> None:
+        self._objects: dict[tuple[NovelId, str], bytes] = {}
+
+    def put(self, novel_id: NovelId, cover: CoverImage, data: bytes) -> None:
+        self._objects[(novel_id, cover.file_name)] = bytes(data)
+
+    def get(self, novel_id: NovelId, cover: CoverImage) -> bytes | None:
+        return self._objects.get((novel_id, cover.file_name))
+
+    def delete(self, novel_id: NovelId, cover: CoverImage) -> None:
+        self._objects.pop((novel_id, cover.file_name), None)
+
+    def delete_novel(self, novel_id: NovelId) -> None:
+        for key in [key for key in self._objects if key[0] == novel_id]:
+            del self._objects[key]
+
+    def file_names(self, novel_id: NovelId) -> list[str]:
+        return sorted(name for owner, name in self._objects if owner == novel_id)
 
 
 class InMemoryContentStorage:
@@ -156,6 +180,13 @@ class InMemoryNovelRepository:
         self._novels[novel_id] = replace(novel, moderation=moderation)
         return True
 
+    def set_cover_image(self, novel_id: NovelId, cover: CoverImage | None) -> bool:
+        novel = self._novels.get(novel_id)
+        if novel is None:
+            return False
+        self._novels[novel_id] = replace(novel, cover_image=cover)
+        return True
+
     def get(self, novel_id: NovelId, for_update: bool = False) -> Novel | None:
         return self._novels.get(novel_id)
 
@@ -183,10 +214,10 @@ class InMemoryNovelRepository:
 
 
 def keep_stored_moderation(novel: Novel, stored: Novel | None) -> Novel:
-    """Mirror the SQL repository: ``save`` never changes an existing novel's moderation."""
-    if stored is None or stored.moderation == novel.moderation:
+    """Mirror the SQL repository: ``save`` never changes an existing novel's moderation or cover image."""
+    if stored is None or (stored.moderation, stored.cover_image) == (novel.moderation, novel.cover_image):
         return novel
-    return replace(novel, moderation=stored.moderation)
+    return replace(novel, moderation=stored.moderation, cover_image=stored.cover_image)
 
 
 def ensure_unique_isbn(novel: Novel, existing: Iterable[Novel]) -> None:
