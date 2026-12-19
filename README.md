@@ -13,7 +13,7 @@ This service should validate JWTs statelessly and authorize behavior from token 
 
 ## Local Development (Docker Compose stack)
 
-The shared local stack (MySQL + auth-api + novels-api) lives in the
+The shared local stack (MySQL + auth-api + novels-api + frontend) lives in the
 [`albedo-infrastructure`](https://github.com/pulbhaba/albedo-infrastructure)
 repository. From a full workspace checkout produced by `repo sync` against
 `albedo-manifest`, run:
@@ -36,9 +36,11 @@ suitable for the local stack and are pre-populated in
 - `HOST` / `PORT` — bind address for the local HTTP server (Compose sets
   `PORT=8000`).
 - `AUTH_ISSUER` — issuer claim expected on incoming access tokens. Defaults
-  to `http://auth-api:8080` for the in-stack auth service.
+  to `http://localhost:8080`, matching the public issuer in access tokens
+  issued by the in-stack auth service.
 - `AUTH_AUDIENCE` — audience claim expected on incoming access tokens.
-  Defaults to `albedo-novel-service`.
+  Defaults to `albedo-client`, matching the client ID carried in local web
+  tokens.
 - `AUTH_JWKS_URL` — JWKS endpoint used to verify token signatures. Defaults
   to `http://auth-api:8080/oauth2/jwks`, the in-stack auth-api endpoint.
 - `NOVELS_CHAPTER_CONTENT_DIR` — directory for local chapter version files.
@@ -233,8 +235,8 @@ public access blocking, and configure the Lambda execution role with the
 permissions above. The local filesystem adapter does not require AWS
 credentials or this bucket setting.
 
-For the shared MySQL, auth-api, and novels stack, run Compose from the
-[`albedo-infrastructure`](https://github.com/pulbhaba/albedo-infrastructure)
+For the shared MySQL, auth-api, novels-api, and frontend stack, run Compose
+from the [`albedo-infrastructure`](https://github.com/pulbhaba/albedo-infrastructure)
 repository. The local server uses `AUTH_ISSUER`, `AUTH_AUDIENCE`, and
 `AUTH_JWKS_URL`; when auth-api runs in Compose, the JWKS URL is
 `http://auth-api:8080/oauth2/jwks`.
