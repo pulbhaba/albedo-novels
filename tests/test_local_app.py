@@ -146,6 +146,14 @@ def test_protected_route_requires_bearer_token() -> None:
     assert response.json()["error"] == "unauthorized"
 
 
+def test_public_chapter_read_requires_bearer_token() -> None:
+    response = _request("GET", "/novels/novel-001/chapters/chapter-1")
+
+    assert response.status_code == 401
+    assert response.headers.get("www-authenticate") == "Bearer"
+    assert response.json()["error"] == "unauthorized"
+
+
 def test_get_novels_returns_paginated_list_when_authenticated() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",

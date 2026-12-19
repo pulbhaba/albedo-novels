@@ -3,7 +3,17 @@ from __future__ import annotations
 import pytest
 
 from albedo_novels_core.application import ChapterContentUseCases, ForbiddenError, NotFoundError
-from albedo_novels_core.domain.models import Chapter, ChapterId, ChapterStatus, Novel, NovelId, NovelStatus, UserContext, UserId
+from albedo_novels_core.domain.models import (
+    Chapter,
+    ChapterContent,
+    ChapterId,
+    ChapterStatus,
+    Novel,
+    NovelId,
+    NovelStatus,
+    UserContext,
+    UserId,
+)
 from albedo_novels_infrastructure.persistence.in_memory import (
     InMemoryChapterRepository,
     InMemoryContentStorage,
@@ -89,3 +99,25 @@ def test_draft_chapter_body_is_hidden_even_when_its_novel_is_published() -> None
         NovelId("novel-1"),
         ChapterId("chapter-1"),
     ).body == "Unpublished draft"
+
+
+def test_public_content_read_fails_closed_without_chapter_metadata() -> None:
+    novel_id = NovelId("novel-1")
+    chapter_id = ChapterId("chapter-1")
+    content = InMemoryContentStorage()
+    content.save(ChapterContent(
+        novel_id,
+        chapter_id,
+        1,
+        "Chapter text",
+        "2026-08-21T00:00:00+00:00",
+        UserId("author-1"),
+    ))
+    use_cases = ChapterContentUseCases(
+        InMemoryNovelRepository([_novel(NovelStatus.PUBLISHED)]),
+        content,
+        FixedClock(),
+    )
+
+    with pytest.raises(NotFoundError):
+        use_cases.get_latest(UserContext(UserId("reader-1")), novel_id, chapter_id)

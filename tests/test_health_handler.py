@@ -186,6 +186,13 @@ def test_get_novels_returns_401_when_bearer_missing() -> None:
     assert json.loads(response["body"])["error"] == "unauthorized"
 
 
+def test_public_chapter_read_returns_401_when_bearer_missing() -> None:
+    response = lambda_handler(_event("GET", "/novels/novel-001/chapters/chapter-1"), None)
+
+    assert response["statusCode"] == 401
+    assert json.loads(response["body"])["error"] == "unauthorized"
+
+
 def test_create_novel_returns_owned_draft() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
