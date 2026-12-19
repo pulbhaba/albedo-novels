@@ -1,118 +1,112 @@
-"""Tests for the core listing use case against the in-memory seeded DAO."""
+"""Tests for the public book listing use case."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from uuid import uuid4
-
-from albedo_novels_core.application import (
-    ListNovelsQuery,
-    NovelUseCases,
-)
-from albedo_novels_infrastructure.persistence.seeded_novel_dao import (
-    SeededNovelDao,
-    SeededNovel,
-)
+from albedo_novels_core.application import ListNovelsQuery, NovelUseCases
 from albedo_novels_core.domain.models import (
+    Chapter,
+    ChapterId,
+    ChapterStatus,
+    LibraryEntry,
     Novel,
     NovelId,
     NovelStatus,
     UserId,
 )
+from albedo_novels_infrastructure.persistence.in_memory import (
+    InMemoryChapterRepository,
+    InMemoryLibraryRepository,
+    InMemoryNovelRepository,
+)
+from albedo_novels_infrastructure.persistence.seeded_novel_dao import SeededNovel, SeededNovelDao
 
 
 class FixedClock:
-    def __init__(self, value: str) -> None:
-        self._value = value
-
     def utcnow_iso(self) -> str:
-        return self._value
+        return "2026-08-07T00:00:00+00:00"
 
 
 class FixedIds:
-    def __init__(self, values: list[str]) -> None:
-        self._values = list(values)
-
     def new_id(self) -> str:
-        return self._values.pop(0)
+        return "unused"
 
 
-class EmptyLibraryRepository:
-    def save(self, entry: object) -> object:
-        return entry
-
-    def delete(self, _user_id: object, _novel_id: object) -> None:
-        return None
-
-    def list_by_user(self, _user_id: object) -> list[object]:
-        return []
-
-
-def _use_cases() -> NovelUseCases:
-    return NovelUseCases(
-        novels=SeededNovelDao(),
-        library=EmptyLibraryRepository(),
-        ids=FixedIds([str(uuid4()) for _ in range(8)]),
-        clock=FixedClock("2026-08-07T00:00:00+00:00"),
+def _novel(novel_id: str, status: NovelStatus = NovelStatus.PUBLISHED) -> Novel:
+    return Novel(
+        id=NovelId(novel_id),
+        title=novel_id,
+        author_id=UserId("author-1"),
+        status=status,
+        created_at="2026-08-01T00:00:00+00:00",
+        updated_at="2026-08-01T00:00:00+00:00",
     )
 
 
-def test_list_novels_returns_seeded_books_paginated() -> None:
+def _chapter(novel_id: str, status: ChapterStatus = ChapterStatus.PUBLISHED) -> Chapter:
+    return Chapter(NovelId(novel_id), ChapterId(f"{novel_id}-chapter"), "Opening", 1, status)
+
+
+def _use_cases() -> NovelUseCases:
+    novels = InMemoryNovelRepository([
+        _novel("novel-popular"),
+        _novel("novel-b"),
+        _novel("novel-a"),
+        _novel("novel-draft", NovelStatus.DRAFT),
+        _novel("novel-empty"),
+        _novel("novel-draft-chapter"),
+    ])
+    chapters = InMemoryChapterRepository([
+        _chapter("novel-popular"),
+        _chapter("novel-b"),
+        _chapter("novel-a"),
+        _chapter("novel-draft"),
+        _chapter("novel-draft-chapter", ChapterStatus.DRAFT),
+    ])
+    library = InMemoryLibraryRepository([
+        LibraryEntry(UserId("reader-1"), NovelId("novel-popular"), "2026-08-02"),
+        LibraryEntry(UserId("reader-2"), NovelId("novel-popular"), "2026-08-02"),
+        LibraryEntry(UserId("reader-1"), NovelId("novel-b"), "2026-08-02"),
+        *[
+            LibraryEntry(UserId(f"draft-reader-{index}"), NovelId("novel-draft"), "2026-08-02")
+            for index in range(5)
+        ],
+        LibraryEntry(UserId("empty-reader"), NovelId("novel-empty"), "2026-08-02"),
+    ])
+    return NovelUseCases(novels, library, FixedIds(), FixedClock(), chapters=chapters)
+
+
+def test_public_listing_excludes_hidden_books_and_orders_by_popularity() -> None:
+    page = _use_cases().list_novels(ListNovelsQuery(limit=10, offset=0))
+
+    assert page.total == 3
+    assert [novel.id for novel in page.items] == ["novel-popular", "novel-b", "novel-a"]
+    assert page.items[0].status is NovelStatus.PUBLISHED
+
+
+def test_public_listing_paginates_after_visibility_and_popularity_filtering() -> None:
     use_cases = _use_cases()
 
-    page = use_cases.list_novels(ListNovelsQuery(limit=2, offset=0))
+    page = use_cases.list_novels(ListNovelsQuery(limit=1, offset=2))
 
-    assert page.total == 4
-    assert page.limit == 2
-    assert page.offset == 0
-    assert [novel.id for novel in page.items] == ["novel-004", "novel-003"]
+    assert page.total == 3
+    assert page.limit == 1
+    assert page.offset == 2
+    assert [novel.id for novel in page.items] == ["novel-a"]
 
 
-def test_list_novels_respects_offset() -> None:
+def test_public_listing_uses_default_limit_and_clamps_bounds() -> None:
     use_cases = _use_cases()
 
-    page = use_cases.list_novels(ListNovelsQuery(limit=2, offset=2))
+    default_page = use_cases.list_novels(ListNovelsQuery(limit=0, offset=-3))
+    clamped_page = use_cases.list_novels(ListNovelsQuery(limit=10_000, offset=0))
 
-    assert [novel.id for novel in page.items] == ["novel-002", "novel-001"]
-
-
-def test_list_novels_uses_default_limit_when_zero_or_negative() -> None:
-    use_cases = _use_cases()
-
-    page = use_cases.list_novels(ListNovelsQuery(limit=0, offset=0))
-
-    assert page.limit == 20
-    assert page.total == 4
-    assert len(page.items) == 4
-
-
-def test_list_novels_clamps_oversized_limit() -> None:
-    use_cases = _use_cases()
-
-    page = use_cases.list_novels(ListNovelsQuery(limit=10_000, offset=0))
-
-    assert page.limit == 100
-
-
-def test_list_novels_negative_offset_normalises_to_zero() -> None:
-    use_cases = _use_cases()
-
-    page = use_cases.list_novels(ListNovelsQuery(limit=1, offset=-3))
-
-    assert page.offset == 0
-    assert page.items[0].id == "novel-004"
+    assert default_page.limit == 20
+    assert default_page.offset == 0
+    assert clamped_page.limit == 100
 
 
 def test_seeded_dao_round_trips_save_and_get() -> None:
     dao = SeededNovelDao(seeds=())
-    novel = Novel(
-        id=NovelId("novel-xyz"),
-        title="Untitled",
-        author_id=UserId("user-1"),
-        status=NovelStatus.DRAFT,
-        created_at=datetime.now(tz=timezone.utc).isoformat(),
-        updated_at=datetime.now(tz=timezone.utc).isoformat(),
-        isbn="978-000000010",
-    )
+    novel = _novel("novel-xyz", NovelStatus.DRAFT)
 
     saved = dao.save(novel)
 
@@ -123,22 +117,8 @@ def test_seeded_dao_round_trips_save_and_get() -> None:
 
 def test_seeded_dao_count_and_list_are_consistent() -> None:
     seeds = (
-        SeededNovel(
-            id="a",
-            title="A",
-            author_id="u",
-            status=NovelStatus.DRAFT,
-            created_at="2026-01-01T00:00:00+00:00",
-            updated_at="2026-01-01T00:00:00+00:00",
-        ),
-        SeededNovel(
-            id="b",
-            title="B",
-            author_id="u",
-            status=NovelStatus.PUBLISHED,
-            created_at="2026-02-01T00:00:00+00:00",
-            updated_at="2026-02-01T00:00:00+00:00",
-        ),
+        SeededNovel("a", "A", "u", NovelStatus.DRAFT, "2026-01-01", "2026-01-01"),
+        SeededNovel("b", "B", "u", NovelStatus.PUBLISHED, "2026-02-01", "2026-02-01"),
     )
 
     dao = SeededNovelDao(seeds=seeds)

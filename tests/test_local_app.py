@@ -127,7 +127,7 @@ def test_protected_route_requires_bearer_token() -> None:
 def test_get_novels_returns_paginated_list_when_authenticated() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=object(),
+        return_value=UserContext(UserId("viewer-1")),
     ):
         response = _request(
             "GET",
@@ -138,10 +138,10 @@ def test_get_novels_returns_paginated_list_when_authenticated() -> None:
 
     assert response.status_code == 200
     body = response.json()
-    assert body["total"] == 4
+    assert body["total"] == 3
     assert body["limit"] == 2
     assert body["offset"] == 0
-    assert [item["id"] for item in body["items"]] == ["novel-004", "novel-003"]
+    assert [item["id"] for item in body["items"]] == ["novel-001", "novel-002"]
     sample = body["items"][0]
     assert set(sample.keys()) == {
         "id",
@@ -158,7 +158,7 @@ def test_get_novels_returns_paginated_list_when_authenticated() -> None:
 def test_get_novels_uses_default_limit_when_query_missing() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=object(),
+        return_value=UserContext(UserId("viewer-1")),
     ):
         response = _request("GET", "/novels", headers=_build_event_headers())
 
@@ -169,7 +169,7 @@ def test_get_novels_uses_default_limit_when_query_missing() -> None:
 def test_get_novels_rejects_negative_offset() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=object(),
+        return_value=UserContext(UserId("viewer-1")),
     ):
         response = _request(
             "GET",
@@ -247,8 +247,7 @@ def test_local_app_loads_and_writes_novels_using_configured_database(
         assert created.status_code == 201
         assert loaded.status_code == 200
         assert loaded.json()["title"] == "Persisted Local Novel"
-        assert listed.json()["total"] == 1
-        assert listed.json()["items"][0]["id"] == novel_id
+        assert listed.json()["total"] == 0
         assert content.status_code == 201
         assert any(chapter_directory.rglob("*.json"))
     finally:
@@ -371,7 +370,7 @@ def test_local_module_exposes_python_module_entrypoint() -> None:
 def test_get_novel_returns_published_novel_payload_when_authenticated() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=object(),
+        return_value=UserContext(UserId("viewer-1")),
     ):
         response = _request(
             "GET",
@@ -389,7 +388,7 @@ def test_get_novel_returns_published_novel_payload_when_authenticated() -> None:
 def test_get_novel_returns_404_for_missing_novel() -> None:
     with patch(
         "albedo_novels_infrastructure.auth.JwtVerifier.verify",
-        return_value=object(),
+        return_value=UserContext(UserId("viewer-1")),
     ):
         response = _request(
             "GET",
@@ -442,8 +441,8 @@ def test_add_favorite_rejects_an_unreadable_draft() -> None:
             headers=_build_event_headers(),
         )
 
-    assert response.status_code == 403
-    assert response.json()["error"] == "forbidden"
+    assert response.status_code == 404
+    assert response.json()["error"] == "not_found"
 
 
 def test_list_library_returns_only_current_users_readable_favorites(
@@ -543,7 +542,8 @@ def test_chapter_metadata_routes_return_canonical_ids_in_display_order(monkeypat
     first_body = first.json()
     second_body = second.json()
     assert first.status_code == 201
-    assert set(first_body) == {"novelId", "chapterId", "title", "displayOrder"}
+    assert set(first_body) == {"novelId", "chapterId", "title", "displayOrder", "status"}
+    assert first_body["status"] == "draft"
     assert first_body["displayOrder"] == 1
     assert second.status_code == 201
     assert listed.status_code == 200

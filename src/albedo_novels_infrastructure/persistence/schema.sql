@@ -38,6 +38,9 @@ CREATE TABLE IF NOT EXISTS chapters (
     novel_id VARCHAR(255) NOT NULL,
     title VARCHAR(255) NOT NULL,
     display_order INTEGER NOT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'draft',
     CONSTRAINT chapters_novel_order_unique UNIQUE (novel_id, display_order),
+    CONSTRAINT chapters_status_check CHECK (status IN ('draft', 'published')),
+    KEY chapters_novel_status_idx (novel_id, status),
     CONSTRAINT chapters_novel_fk FOREIGN KEY (novel_id) REFERENCES novels (id) ON DELETE CASCADE
 );

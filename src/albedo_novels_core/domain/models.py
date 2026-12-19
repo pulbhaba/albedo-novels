@@ -15,6 +15,11 @@ class NovelStatus(StrEnum):
     PUBLISHED = "published"
 
 
+class ChapterStatus(StrEnum):
+    DRAFT = "draft"
+    PUBLISHED = "published"
+
+
 @dataclass(frozen=True)
 class UserContext:
     user_id: UserId
@@ -122,3 +127,8 @@ class Chapter:
     chapter_id: ChapterId
     title: str
     display_order: int
+    status: ChapterStatus = ChapterStatus.DRAFT
+
+    @property
+    def is_published(self) -> bool:
+        return self.status == ChapterStatus.PUBLISHED

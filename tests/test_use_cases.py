@@ -12,6 +12,9 @@ from albedo_novels_core.application import (
     UpdateNovelCommand,
 )
 from albedo_novels_core.domain.models import (
+    Chapter,
+    ChapterId,
+    ChapterStatus,
     LibraryEntry,
     Novel,
     NovelId,
@@ -59,6 +62,24 @@ class InMemoryLibraryRepository:
     def list_by_user(self, user_id: UserId) -> list[LibraryEntry]:
         return [entry for entry in self.entries.values() if entry.user_id == user_id]
 
+    def count_by_novel(self, novel_id: NovelId) -> int:
+        return sum(1 for entry in self.entries.values() if entry.novel_id == novel_id)
+
+
+class PublishedChapterRepository:
+    def list_by_novel(self, novel_id: NovelId) -> list[Chapter]:
+        if novel_id != NovelId("novel-published"):
+            return []
+        return [
+            Chapter(
+                novel_id,
+                ChapterId("chapter-1"),
+                "Opening",
+                1,
+                ChapterStatus.PUBLISHED,
+            )
+        ]
+
 
 class FixedIds:
     def new_id(self) -> str:
@@ -76,7 +97,14 @@ def _use_cases(
 ) -> tuple[NovelUseCases, InMemoryNovelRepository, InMemoryLibraryRepository]:
     novels = novels or InMemoryNovelRepository()
     library = library or InMemoryLibraryRepository()
-    return NovelUseCases(novels, library, FixedIds(), FixedClock()), novels, library
+    use_cases = NovelUseCases(
+        novels,
+        library,
+        FixedIds(),
+        FixedClock(),
+        chapters=PublishedChapterRepository(),
+    )
+    return use_cases, novels, library
 
 
 def _draft() -> Novel:
@@ -185,7 +213,7 @@ def test_get_novel_rejects_unreadable_drafts_and_missing_novels() -> None:
     use_cases, _, _ = _use_cases(InMemoryNovelRepository([_draft()]))
     reader = UserContext(UserId("reader-1"))
 
-    with pytest.raises(ForbiddenError):
+    with pytest.raises(NotFoundError):
         use_cases.get_novel(reader, NovelId("novel-draft"))
     with pytest.raises(NotFoundError):
         use_cases.get_novel(reader, NovelId("novel-missing"))
@@ -208,7 +236,7 @@ def test_add_favorite_persists_entry_for_a_readable_novel() -> None:
 def test_add_favorite_rejects_a_draft_the_reader_cannot_read() -> None:
     use_cases, _, library = _use_cases(InMemoryNovelRepository([_draft()]))
 
-    with pytest.raises(ForbiddenError):
+    with pytest.raises(NotFoundError):
         use_cases.add_favorite(UserContext(UserId("reader-1")), NovelId("novel-draft"))
 
     assert library.list_by_user(UserId("reader-1")) == []

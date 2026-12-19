@@ -1,8 +1,9 @@
 """Contract tests for the in-memory persistence adapters."""
 from __future__ import annotations
 
-from albedo_novels_core.domain.models import LibraryEntry, Novel, NovelId, NovelStatus, UserId
+from albedo_novels_core.domain.models import Chapter, ChapterId, ChapterStatus, LibraryEntry, Novel, NovelId, NovelStatus, UserId
 from albedo_novels_infrastructure.persistence.in_memory import (
+    InMemoryChapterRepository,
     InMemoryLibraryRepository,
     InMemoryNovelRepository,
 )
@@ -67,6 +68,7 @@ def test_library_repository_is_idempotent_and_orders_entries() -> None:
 
     repository.delete(UserId("reader-1"), NovelId("novel-a"))
     assert repository.list_by_user(UserId("reader-1")) == [first]
+    assert repository.count_by_novel(NovelId("novel-b")) == 1
 
 
 def test_repository_instances_do_not_share_state() -> None:
@@ -75,3 +77,11 @@ def test_repository_instances_do_not_share_state() -> None:
 
     assert first.get(NovelId("novel-1")) is not None
     assert second.get(NovelId("novel-1")) is None
+
+
+def test_chapter_repository_round_trips_publication_state() -> None:
+    repository = InMemoryChapterRepository()
+    chapter = Chapter(NovelId("novel-1"), ChapterId("chapter-1"), "Opening", 1, ChapterStatus.PUBLISHED)
+
+    assert repository.save(chapter) == chapter
+    assert repository.list_by_novel(NovelId("novel-1")) == [chapter]

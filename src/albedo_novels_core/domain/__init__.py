@@ -6,6 +6,7 @@ application layer.
 from __future__ import annotations
 
 from albedo_novels_core.domain.models import (
+    ChapterStatus,
     LibraryEntry,
     Novel,
     NovelId,
@@ -15,6 +16,7 @@ from albedo_novels_core.domain.models import (
 )
 
 __all__ = [
+    "ChapterStatus",
     "LibraryEntry",
     "Novel",
     "NovelId",

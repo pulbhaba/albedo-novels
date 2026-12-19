@@ -7,7 +7,7 @@ from albedo_novels_core.application import (
     ForbiddenError,
     NotFoundError,
 )
-from albedo_novels_core.domain.models import Chapter, ChapterId, Novel, NovelId, NovelStatus, UserContext, UserId
+from albedo_novels_core.domain.models import Chapter, ChapterId, ChapterStatus, Novel, NovelId, NovelStatus, UserContext, UserId
 from albedo_novels_infrastructure.persistence.in_memory import InMemoryChapterRepository, InMemoryNovelRepository
 
 
@@ -53,9 +53,9 @@ def test_owner_creates_stable_chapter_ids_with_sequential_display_order() -> Non
 
 def test_chapter_listing_orders_metadata_by_display_order_then_id() -> None:
     use_cases, chapters = _use_cases(NovelStatus.PUBLISHED)
-    chapters.save(Chapter(NovelId("novel-1"), ChapterId("chapter-z"), "Later", 2))
-    chapters.save(Chapter(NovelId("novel-1"), ChapterId("chapter-b"), "Earlier B", 1))
-    chapters.save(Chapter(NovelId("novel-1"), ChapterId("chapter-a"), "Earlier A", 1))
+    chapters.save(Chapter(NovelId("novel-1"), ChapterId("chapter-z"), "Later", 2, ChapterStatus.PUBLISHED))
+    chapters.save(Chapter(NovelId("novel-1"), ChapterId("chapter-b"), "Earlier B", 1, ChapterStatus.PUBLISHED))
+    chapters.save(Chapter(NovelId("novel-1"), ChapterId("chapter-a"), "Earlier A", 1, ChapterStatus.PUBLISHED))
 
     listed = use_cases.list_chapters(UserContext(UserId("reader-1")), NovelId("novel-1"))
 
@@ -64,6 +64,16 @@ def test_chapter_listing_orders_metadata_by_display_order_then_id() -> None:
         ChapterId("chapter-b"),
         ChapterId("chapter-z"),
     ]
+
+
+def test_reader_chapter_listing_excludes_draft_chapters() -> None:
+    use_cases, chapters = _use_cases(NovelStatus.PUBLISHED)
+    chapters.save(Chapter(NovelId("novel-1"), ChapterId("published"), "Published", 1, ChapterStatus.PUBLISHED))
+    chapters.save(Chapter(NovelId("novel-1"), ChapterId("draft"), "Draft", 2))
+
+    listed = use_cases.list_chapters(UserContext(UserId("reader-1")), NovelId("novel-1"))
+
+    assert [chapter.chapter_id for chapter in listed] == [ChapterId("published")]
 
 
 def test_metadata_creation_allows_owner_and_editor_but_forbids_other_users() -> None:
@@ -79,7 +89,7 @@ def test_metadata_creation_allows_owner_and_editor_but_forbids_other_users() -> 
 def test_listing_enforces_novel_read_access_and_missing_novels_return_not_found() -> None:
     use_cases, _ = _use_cases()
 
-    with pytest.raises(ForbiddenError):
+    with pytest.raises(NotFoundError):
         use_cases.list_chapters(UserContext(UserId("reader-1")), NovelId("novel-1"))
     with pytest.raises(NotFoundError):
         use_cases.list_chapters(UserContext(UserId("author-1")), NovelId("missing"))

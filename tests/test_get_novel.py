@@ -1,73 +1,63 @@
-"""Tests for the framework-free get_novel use case against the seeded DAO."""
+"""Tests for direct novel reads against public visibility rules."""
 from __future__ import annotations
 
-from albedo_novels_core.application import (
-    ForbiddenError,
-    NotFoundError,
-    NovelUseCases,
-)
+import pytest
+
+from albedo_novels_core.application import NotFoundError, NovelUseCases
 from albedo_novels_core.domain.models import (
+    Chapter,
+    ChapterId,
+    ChapterStatus,
     NovelId,
     UserContext,
     UserId,
 )
+from albedo_novels_infrastructure.persistence.in_memory import (
+    InMemoryChapterRepository,
+    InMemoryLibraryRepository,
+)
 from albedo_novels_infrastructure.persistence.seeded_novel_dao import SeededNovelDao
 
 
-class EmptyLibraryRepository:
-    def save(self, entry: object) -> object:
-        return entry
-
-    def delete(self, _user_id: object, _novel_id: object) -> None:
-        return None
-
-    def list_by_user(self, _user_id: object) -> list[object]:
-        return []
-
-
 def _use_cases() -> NovelUseCases:
+    chapters = InMemoryChapterRepository([
+        Chapter(NovelId("novel-001"), ChapterId("chapter-1"), "Opening", 1, ChapterStatus.PUBLISHED),
+        Chapter(NovelId("novel-002"), ChapterId("chapter-1"), "Opening", 1, ChapterStatus.DRAFT),
+    ])
     return NovelUseCases(
         novels=SeededNovelDao(),
-        library=EmptyLibraryRepository(),
+        library=InMemoryLibraryRepository(),
         ids=type("Ids", (), {"new_id": staticmethod(lambda: "unused")})(),
         clock=type("Clock", (), {"utcnow_iso": staticmethod(lambda: "2026-08-11T00:00:00+00:00")})(),
+        chapters=chapters,
     )
 
 
-def test_get_novel_returns_published_novel_for_reader() -> None:
-    use_cases = _use_cases()
-    reader = UserContext(user_id=UserId("reader-1"))
-
-    novel = use_cases.get_novel(reader, NovelId("novel-001"))
+def test_get_novel_returns_published_novel_with_a_published_chapter() -> None:
+    novel = _use_cases().get_novel(UserContext(UserId("reader-1")), NovelId("novel-001"))
 
     assert novel.id == "novel-001"
     assert novel.title == "The Glass Compass"
     assert novel.status.value == "published"
 
 
-def test_get_novel_returns_draft_novel_for_owner() -> None:
-    use_cases = _use_cases()
-    owner = UserContext(user_id=UserId("user-1"))
-
-    novel = use_cases.get_novel(owner, NovelId("novel-004"))
+def test_get_novel_returns_draft_novel_for_its_owner() -> None:
+    novel = _use_cases().get_novel(UserContext(UserId("user-1")), NovelId("novel-004"))
 
     assert novel.id == "novel-004"
     assert novel.status.value == "draft"
 
 
-def test_get_novel_raises_forbidden_when_reader_reads_draft() -> None:
+def test_get_novel_hides_drafts_and_published_novels_without_public_chapters() -> None:
     use_cases = _use_cases()
-    reader = UserContext(user_id=UserId("reader-9"))
+    reader = UserContext(UserId("reader-9"))
 
-    import pytest
-    with pytest.raises(ForbiddenError):
+    with pytest.raises(NotFoundError):
         use_cases.get_novel(reader, NovelId("novel-004"))
+    with pytest.raises(NotFoundError):
+        use_cases.get_novel(reader, NovelId("novel-002"))
 
 
 def test_get_novel_raises_not_found_for_missing_id() -> None:
-    use_cases = _use_cases()
-    reader = UserContext(user_id=UserId("reader-1"))
-
-    import pytest
     with pytest.raises(NotFoundError):
-        use_cases.get_novel(reader, NovelId("novel-missing"))
+        _use_cases().get_novel(UserContext(UserId("reader-1")), NovelId("novel-missing"))
