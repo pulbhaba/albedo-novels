@@ -3,8 +3,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from albedo_novels_core.domain.cover import MAX_COVER_BYTES
+
 Method = Literal["GET", "POST", "PATCH", "PUT", "DELETE"]
 RouteHandler = str
+# Largest request body any route accepts unless it sets its own limit; it
+# matches the 3 MiB proxy limit in front of the service.
+DEFAULT_MAX_BODY_BYTES = 3 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -13,6 +18,8 @@ class Route:
     path: str
     handler: RouteHandler
     auth_required: bool
+    # Adapters reject larger bodies with 413 before reading them in full.
+    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
 
 
 # This is the only place where the public HTTP surface is declared. Adapters
@@ -38,7 +45,7 @@ ROUTES: tuple[Route, ...] = (
     Route("PATCH", "/manuscripts/{novel_id}", "update_manuscript", True),
     Route("DELETE", "/manuscripts/{novel_id}", "delete_manuscript", True),
     Route("GET", "/manuscripts/{novel_id}/cover", "get_manuscript_cover", True),
-    Route("PUT", "/manuscripts/{novel_id}/cover", "upload_manuscript_cover", True),
+    Route("PUT", "/manuscripts/{novel_id}/cover", "upload_manuscript_cover", True, MAX_COVER_BYTES),
     Route("DELETE", "/manuscripts/{novel_id}/cover", "remove_manuscript_cover", True),
     Route("GET", "/manuscripts/{novel_id}/chapters", "list_manuscript_chapters", True),
     Route("POST", "/manuscripts/{novel_id}/chapters", "create_manuscript_chapter", True),

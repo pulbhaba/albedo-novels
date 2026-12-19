@@ -1347,3 +1347,28 @@ def test_reader_navigation_and_progress(scenario) -> None:  # noqa: ANN001
 @MODERATION_SCENARIOS
 def test_moderation(scenario) -> None:  # noqa: ANN001
     scenario(_send)
+
+
+def test_declared_content_length_over_the_route_limit_is_rejected_without_reading_the_body() -> None:
+    # The header alone decides: the (small) body is never read.
+    response = _request(
+        "PUT",
+        "/manuscripts/novel-001/cover",
+        headers={"content-length": str(2 * 1024 * 1024 + 1), "content-type": "image/png"},
+        content=b"tiny",
+    )
+    assert response.status_code == 413
+    assert response.json() == {
+        "error": "payload_too_large",
+        "message": f"The request body must be {2 * 1024 * 1024} bytes or smaller.",
+        "field": "body",
+    }
+
+    response = _request("POST", "/manuscripts", headers={"content-length": str(3 * 1024 * 1024 + 1)}, content=b"{}")
+    assert response.status_code == 413
+
+
+def test_streamed_body_without_content_length_is_capped() -> None:
+    response = _request("GET", "/health", content=b"x" * (3 * 1024 * 1024 + 1))
+    assert (response.status_code, response.json()["error"]) == (413, "payload_too_large")
+    assert _request("GET", "/health", content=b"x" * 1024).status_code == 200

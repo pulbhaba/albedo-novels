@@ -7,7 +7,7 @@ from typing import Any, Mapping, Protocol
 from albedo_novels_core.application.ports import Authenticator
 from albedo_novels_core.domain.models import UserContext
 from albedo_novels_infrastructure.auth import AuthenticationError
-from .routes import ROUTES, Route
+from .routes import DEFAULT_MAX_BODY_BYTES, ROUTES, Route
 
 
 DEFAULT_LIMIT = 20
@@ -105,6 +105,24 @@ class HttpApplication:
                 "path": request.path,
             },
         )
+
+
+def request_body_limit(method: str, path: str) -> int:
+    """The largest body the matched route accepts; unmatched requests get the default."""
+    route = _find_route(method, path)
+    return route.max_body_bytes if route is not None else DEFAULT_MAX_BODY_BYTES
+
+
+def payload_too_large_response(limit: int) -> HttpResponse:
+    """The 413 both adapters send before reading an oversize body."""
+    return HttpResponse(
+        413,
+        {
+            "error": "payload_too_large",
+            "message": f"The request body must be {limit} bytes or smaller.",
+            "field": "body",
+        },
+    )
 
 
 def unmatched_route_response(method: str, path: str) -> HttpResponse:

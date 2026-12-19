@@ -628,15 +628,27 @@ errors:
 | --- | --- | --- | --- |
 | `Content-Type` missing or not one of the three types (parameters are ignored) | `415` | `unsupported_media_type` | `Content-Type` |
 | Empty body | `400` | `validation_error` | `body` |
-| Body larger than 2 MiB (2 097 152 bytes) | `413` | `payload_too_large` | `body` |
+| Body larger than 2 MiB (2 097 152 bytes); refused by the adapter before authentication, from `Content-Length` or while streaming | `413` | `payload_too_large` | `body` |
 | Leading magic bytes are not the declared format (a spoofed `Content-Type`) | `400` | `validation_error` | `body` |
 | Not decodable by the declared format's decoder, or truncated | `400` | `validation_error` | `body` |
-| Width or height outside 200–4000 pixels (no aspect-ratio rule) | `400` | `validation_error` | `body` |
+| Width or height outside 200–4000 pixels, or more than 16 000 000 pixels (no aspect-ratio rule) | `400` | `validation_error` | `body` |
+| Any decoder or encoder error, including corrupt EXIF that Pillow cannot read | `400` | `validation_error` | `body` |
 
 An accepted image is decoded and re-encoded in the same format with Pillow:
 EXIF (including GPS), XMP, comments, and PNG text chunks are dropped, the EXIF
-orientation is applied to the pixels, only the first frame of an animation is
-kept, and the ICC colour profile is preserved. The stored object is named by
+orientation is applied to the pixels (unreadable EXIF counts as upright), only
+the first frame of an animation is kept, and the ICC colour profile is
+preserved. Images whose longest side exceeds 1600 pixels are downscaled to
+1600 (JPEG uses decoder-side scaling). Encoder settings: JPEG quality 85, PNG
+`compress_level` 6 without `optimize`, WebP quality 85 with `method` 1.
+
+Re-encoding cost is bounded by the pixel limit, not the 2 MiB body limit,
+because a flat 4000×4000 image compresses to tens of kilobytes. Measured worst
+cases (4000×4000, one process per run, Pillow 13, Python 3.12, x86-64): JPEG
+about 0.5 s and 40 MB peak memory growth; PNG about 2–2.6 s and 160 MB; WebP
+about 4.3–4.7 s and 290 MB (Pillow's WebP decoder holds several full-size
+RGBA frames). Give the Lambda function at least 1024 MB of memory (which also
+buys more CPU) and a timeout of at least 15 s. The stored object is named by
 the SHA-256 of the re-encoded bytes, so each upload gets a new URL and old URLs
 stop working; the replaced object is deleted after the novel points at the new
 one. Removing the cover or deleting the novel deletes its objects. Metadata
@@ -655,6 +667,12 @@ fetches but cannot recall copies already held by browsers or shared caches.
 Authors preview covers of unpublished novels by fetching
 `GET /manuscripts/{novelId}/cover` with their bearer token and showing the
 result as a blob URL.
+
+Both adapters refuse request bodies over the route's limit with
+`413 payload_too_large` (field `body`) before authentication: 2 MiB for the
+cover upload and 3 MiB for every other route. FastAPI checks `Content-Length`
+and caps streamed reads; Lambda measures the encoded body before
+base64-decoding or parsing it.
 
 `coverImageUrl` is relative to the service root; browser clients prefix it
 with their novels API base (for the web app, `/api`). That requires the

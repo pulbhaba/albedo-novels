@@ -15,7 +15,15 @@ from albedo_novels_infrastructure.composition import (
     prepare_local_database,
 )
 from albedo_novels_infrastructure.config import ALLOWED_HEADERS, ALLOWED_METHODS, cors_allowed_origins
-from albedo_novels_infrastructure.http import HttpApplication, HttpRequest, ROUTES, Route
+from albedo_novels_infrastructure.http import (
+    HttpApplication,
+    HttpRequest,
+    HttpResponse,
+    ROUTES,
+    Route,
+    payload_too_large_response,
+    request_body_limit,
+)
 
 
 @asynccontextmanager
@@ -42,7 +50,10 @@ def _application() -> HttpApplication:
 
 def _endpoint(route: Route | None):
     async def handle(request: Request) -> Response:
-        raw_body = await request.body()
+        limit = request_body_limit(route.method if route is not None else request.method, request.url.path)
+        raw_body = await _read_body(request, limit)
+        if raw_body is None:
+            return _response(payload_too_large_response(limit))
         try:
             body = json.loads(raw_body) if raw_body else None
         except (ValueError, UnicodeDecodeError):
@@ -56,14 +67,35 @@ def _endpoint(route: Route | None):
             body=body,
             raw_body=raw_body,
         )
-        response = _application().handle(shared_request)
-        if response.content is not None:
-            return Response(content=response.content, status_code=response.status_code, headers=dict(response.headers))
-        if response.body is None:
-            return Response(status_code=response.status_code, headers=dict(response.headers))
-        return JSONResponse(status_code=response.status_code, content=response.body, headers=dict(response.headers))
+        return _response(_application().handle(shared_request))
 
     return handle
+
+
+async def _read_body(request: Request, limit: int) -> bytes | None:
+    """Read at most ``limit`` bytes; ``None`` when the body is larger.
+
+    A declared ``Content-Length`` over the limit is rejected without reading;
+    otherwise the stream is read in chunks and abandoned once it exceeds the
+    limit, so an oversize body is never held in memory.
+    """
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > limit:
+        return None
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > limit:
+            return None
+    return bytes(body)
+
+
+def _response(response: HttpResponse) -> Response:
+    if response.content is not None:
+        return Response(content=response.content, status_code=response.status_code, headers=dict(response.headers))
+    if response.body is None:
+        return Response(status_code=response.status_code, headers=dict(response.headers))
+    return JSONResponse(status_code=response.status_code, content=response.body, headers=dict(response.headers))
 
 
 # Route registration is adapter glue only. Endpoint behavior and auth remain

@@ -1200,3 +1200,27 @@ def test_reader_navigation_and_progress(scenario) -> None:  # noqa: ANN001
 @MODERATION_SCENARIOS
 def test_moderation(scenario) -> None:  # noqa: ANN001
     scenario(_send)
+
+
+def test_lambda_measures_the_body_before_decoding_it() -> None:
+    limit = 2 * 1024 * 1024
+    # Not valid base64 at all: the size alone rejects it, nothing is decoded.
+    oversize = {**_event("PUT", "/manuscripts/novel-001/cover"), "body": "!" * (limit * 4 // 3 + 8), "isBase64Encoded": True}
+    response = lambda_handler(oversize, None)
+    assert response["statusCode"] == 413
+    assert json.loads(response["body"]) == {
+        "error": "payload_too_large",
+        "message": f"The request body must be {limit} bytes or smaller.",
+        "field": "body",
+    }
+
+    # Exactly at the limit (with base64 padding) is not too large; it fails authentication instead.
+    at_limit = {
+        **_event("PUT", "/manuscripts/novel-001/cover"),
+        "body": base64.b64encode(b"\x00" * limit).decode("ascii"),
+        "isBase64Encoded": True,
+    }
+    assert lambda_handler(at_limit, None)["statusCode"] == 401
+
+    text = {**_event("POST", "/manuscripts"), "body": "é" * (3 * 1024 * 1024 // 2 + 1)}
+    assert lambda_handler(text, None)["statusCode"] == 413

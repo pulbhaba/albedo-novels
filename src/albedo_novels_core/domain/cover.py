@@ -15,6 +15,8 @@ from albedo_novels_core.domain.models import COVER_IMAGE_EXTENSIONS, CoverImage
 MAX_COVER_BYTES = 2 * 1024 * 1024
 MIN_COVER_SIDE = 200
 MAX_COVER_SIDE = 4000
+# Bounds decode memory independently of the side limit (4000x4000 is the largest allowed).
+MAX_COVER_PIXELS = 16_000_000
 COVER_MEDIA_TYPES: tuple[str, ...] = tuple(COVER_IMAGE_EXTENSIONS)
 CONTENT_TYPE_FIELD = "Content-Type"
 
@@ -71,7 +73,11 @@ def require_matching_format(data: bytes, media_type: str) -> None:
 
 
 def require_cover_dimensions(width: int, height: int) -> None:
-    if not (MIN_COVER_SIDE <= width <= MAX_COVER_SIDE and MIN_COVER_SIDE <= height <= MAX_COVER_SIDE):
+    if not (
+        MIN_COVER_SIDE <= width <= MAX_COVER_SIDE
+        and MIN_COVER_SIDE <= height <= MAX_COVER_SIDE
+        and width * height <= MAX_COVER_PIXELS
+    ):
         raise ValidationError(
             "body",
             f"The image must be between {MIN_COVER_SIDE}x{MIN_COVER_SIDE} and "

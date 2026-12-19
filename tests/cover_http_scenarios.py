@@ -73,6 +73,8 @@ def check_upload_sets_cover_image_url_and_serves_it_publicly(send: Send, send_ra
     assert headers["cache-control"] == "public, max-age=31536000, immutable"
     assert headers["x-content-type-options"] == "nosniff"
     assert headers["content-security-policy"] == "default-src 'none'; sandbox"
+    assert headers["cross-origin-resource-policy"] == "cross-origin"
+    assert "set-cookie" not in headers
     assert b"Camera Maker" not in body
     with Image.open(BytesIO(body)) as served:
         assert (served.format, served.size) == ("JPEG", (300, 450))
@@ -98,6 +100,14 @@ def check_upload_rejections(send: Send, send_raw: SendRaw) -> None:
         response_status, body = _upload(send_raw, NOVEL, data, content_type)
         assert (content_type, response_status, body["error"], body["field"]) == (content_type, status, error, field)
 
+    # Oversize bodies are refused before authentication or decoding.
+    status, _, body = send_raw(
+        "PUT", f"/manuscripts/{NOVEL}/cover", data=b"\x00" * (2 * 1024 * 1024 + 1), content_type="image/png", authenticated=False
+    )
+    assert (status, _json(body)["error"], _json(body)["field"]) == (413, "payload_too_large", "body")
+    status, _, body = send_raw("PATCH", f"/manuscripts/{NOVEL}", data=b" " * (3 * 1024 * 1024 + 1), content_type="application/json")
+    assert (status, _json(body)["error"]) == (413, "payload_too_large")
+
     assert _upload(send_raw, OTHER_NOVEL, png)[0] == 404
     assert _upload(send_raw, "missing-novel", png)[0] == 404
     assert send_raw("PUT", f"/manuscripts/{NOVEL}/cover", data=png, content_type="image/png", roles={"ROLE_USER"})[0] == 403
@@ -106,6 +116,10 @@ def check_upload_rejections(send: Send, send_raw: SendRaw) -> None:
     _, manuscript = send("GET", f"/manuscripts/{NOVEL}", roles=EDITOR)
     assert manuscript["coverImageUrl"] is None
     assert composition._LOCAL_COVERS.file_names(NOVEL) == []
+
+    # Exactly at the limit is read and accepted (trailing bytes after the PNG end are ignored).
+    at_limit = png + b"\x00" * (2 * 1024 * 1024 - len(png))
+    assert _upload(send_raw, NOVEL, at_limit)[0] == 200
 
 
 def check_drafts_and_taken_down_novels_hide_their_cover(send: Send, send_raw: SendRaw) -> None:
@@ -121,6 +135,8 @@ def check_drafts_and_taken_down_novels_hide_their_cover(send: Send, send_raw: Se
     assert headers["content-type"] == "image/webp"
     assert headers["cache-control"] == "private, no-cache"
     assert headers["x-content-type-options"] == "nosniff"
+    assert headers["content-security-policy"] == "default-src 'none'; sandbox"
+    assert headers["cross-origin-resource-policy"] == "cross-origin"
     assert send_raw("GET", f"/manuscripts/{DRAFT}/cover", roles=EDITOR, user_id="user-2")[0] == 404
     assert send_raw("GET", f"/manuscripts/{DRAFT}/cover", authenticated=False)[0] == 401
 
