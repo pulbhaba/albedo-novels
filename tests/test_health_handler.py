@@ -31,6 +31,7 @@ from albedo_novels_infrastructure.persistence.in_memory import InMemoryCoverImag
 
 from cover_http_scenarios import SCENARIOS as COVER_SCENARIOS
 from moderation_http_scenarios import SCENARIOS as MODERATION_SCENARIOS
+from pen_name_http_scenarios import SCENARIOS as PEN_NAME_SCENARIOS
 from reader_http_scenarios import SCENARIOS as READER_NAVIGATION_SCENARIOS
 from catalog_fixtures import (
     CATALOG_CASES,
@@ -1191,6 +1192,11 @@ def test_public_version_history_route_is_gone() -> None:
 
 @READER_NAVIGATION_SCENARIOS
 def test_reader_navigation_and_progress(scenario) -> None:  # noqa: ANN001
+    scenario(_send)
+
+
+@PEN_NAME_SCENARIOS
+def test_pen_name_refresh(scenario) -> None:  # noqa: ANN001
     scenario(_send)
 
 

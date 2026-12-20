@@ -81,6 +81,14 @@ class SeededNovelDao:
         self._novels = [replace(item, cover_image=cover) if item.id == novel_id else item for item in self._novels]
         return True
 
+    def rename_author(self, author_id: UserId, author_name: str) -> int:
+        stale = {
+            novel.id for novel in self._novels
+            if novel.author_id == author_id and novel.author_name != author_name
+        }
+        self._novels = [replace(item, author_name=author_name) if item.id in stale else item for item in self._novels]
+        return len(stale)
+
     def get(self, novel_id: NovelId, for_update: bool = False) -> Novel | None:
         return next((novel for novel in self._novels if novel.id == novel_id), None)
 

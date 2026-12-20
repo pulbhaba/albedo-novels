@@ -170,6 +170,13 @@ class NovelRepository(Protocol):
     def set_cover_image(self, novel_id: NovelId, cover: CoverImage | None) -> bool:
         """Record or clear the uploaded cover of one novel, changing nothing else; return whether it exists."""
 
+    def rename_author(self, author_id: UserId, author_name: str) -> int:
+        """Set ``author_name`` on every novel of one author whose stored name differs.
+
+        One conditional update that changes nothing else (``updated_at`` is
+        kept); returns the number of novels changed, 0 when all are current.
+        """
+
     def get(self, novel_id: NovelId, for_update: bool = False) -> Novel | None:
         """Load a novel by ID; ``for_update`` locks its row for the current transaction."""
 

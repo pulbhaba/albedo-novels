@@ -82,6 +82,21 @@ def _require_editor(user: UserContext) -> None:
         raise ForbiddenError("Manuscript access requires ROLE_EDITOR.")
 
 
+def _require_writer(novels: NovelRepository, user: UserContext) -> None:
+    """Authorize a manuscript write and bring the caller's pen name up to date.
+
+    Every novel of the caller whose stored ``author_name`` differs from the
+    token's ``name`` claim is renamed in one update, so a pen-name change
+    reaches existing novels on the writer's next write. It runs before the
+    write, so a novel saved later in the same request keeps the new name; a
+    token without a usable name changes nothing.
+    """
+    _require_editor(user)
+    pen_name = user.pen_name
+    if pen_name is not None:
+        novels.rename_author(user.user_id, pen_name)
+
+
 def _load_owned_novel(
     novels: NovelRepository,
     user: UserContext,
@@ -205,7 +220,7 @@ class NovelUseCases:
         return self._genres.list_genres()
 
     def create_novel(self, user: UserContext, command: CreateNovelCommand) -> NovelSummary:
-        _require_editor(user)
+        _require_writer(self._novels, user)
         self._require_known_genres(command.genres)
         now = self._clock.utcnow_iso()
         novel = Novel(
@@ -232,7 +247,7 @@ class NovelUseCases:
         The publication status is not editable here; it changes only when a
         chapter is published. The author name is refreshed from the token.
         """
-        _require_editor(user)
+        _require_writer(self._novels, user)
         novel = _load_owned_novel(self._novels, user, novel_id)
         if command.genres is not None:
             # A novel keeps a genre retired after it was assigned, so resubmitting it is allowed.
@@ -261,7 +276,7 @@ class NovelUseCases:
         storage are cleaned up afterwards, so a failure there leaves only
         unreachable objects behind.
         """
-        _require_editor(user)
+        _require_writer(self._novels, user)
         _load_owned_novel(self._novels, user, novel_id)
         with self._uow.atomic():
             if self._progress is not None:
@@ -377,16 +392,17 @@ class NovelUseCases:
         ))
         return self._progress_view(user, novel_id)
 
-    def get_progress(self, user: UserContext, novel_id: NovelId) -> ReadingProgressView:
-        """The reader's progress in a visible novel.
+    def get_progress(self, user: UserContext, novel_id: NovelId) -> ReadingProgressView | None:
+        """The reader's progress in a visible novel, or ``None`` before the first read.
 
-        Progress pointing at a chapter that is no longer published reads as
-        no progress (``NotFoundError``); it comes back if the chapter is
-        published again.
+        A missing or hidden novel raises ``NotFoundError``. Progress pointing
+        at a chapter that is no longer published reads as no progress
+        (``None``); it comes back if the chapter is published again.
         """
         _require_reader(user)
         self._visible_summary(novel_id)
-        return self._progress_view(user, novel_id)
+        state = self._reading.reading_states(user.user_id, [novel_id]).get(novel_id)
+        return state.progress if state is not None else None
 
     def _progress_view(self, user: UserContext, novel_id: NovelId) -> ReadingProgressView:
         state = self._reading.reading_states(user.user_id, [novel_id]).get(novel_id)
@@ -750,7 +766,7 @@ class ChapterContentUseCases:
         yet or the latest version has been published. An unchanged body
         writes no content.
         """
-        _require_editor(user)
+        _require_writer(self._novels, user)
         _load_owned_novel(self._novels, user, novel_id)
         assert self._chapters is not None
         _ensure_reconciled(self._chapters, self._content, self._uow, novel_id, chapter_id)
@@ -842,7 +858,7 @@ class ChapterMetadataUseCases:
         body: str = "",
     ) -> Chapter:
         """Append a draft chapter; the title defaults and the body may be empty."""
-        _require_editor(user)
+        _require_writer(self._novels, user)
         _load_owned_novel(self._novels, user, novel_id)
         now = self._now()
         chapter_id = ChapterId(self._ids.new_id())
@@ -871,7 +887,7 @@ class ChapterMetadataUseCases:
 
     def rename_chapter(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId, title: str) -> Chapter:
         """Change the title; titles are not versioned, so readers see it at once."""
-        _require_editor(user)
+        _require_writer(self._novels, user)
         _load_owned_novel(self._novels, user, novel_id)
         _ensure_reconciled(self._chapters, self._content, self._uow, novel_id, chapter_id)
         with self._uow.atomic():
@@ -886,7 +902,7 @@ class ChapterMetadataUseCases:
         bumps the novel's ``updatedAt``. Publishing with nothing pending
         changes nothing.
         """
-        _require_editor(user)
+        _require_writer(self._novels, user)
         _load_owned_novel(self._novels, user, novel_id)
         content = self._require_content()
         _ensure_reconciled(self._chapters, content, self._uow, novel_id, chapter_id)
@@ -920,7 +936,7 @@ class ChapterMetadataUseCases:
 
     def unpublish_chapter(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> Chapter:
         """Hide a chapter from readers, keeping its content; a draft is left as is."""
-        _require_editor(user)
+        _require_writer(self._novels, user)
         _load_owned_novel(self._novels, user, novel_id)
         _ensure_reconciled(self._chapters, self._content, self._uow, novel_id, chapter_id)
         with self._uow.atomic():
@@ -932,7 +948,7 @@ class ChapterMetadataUseCases:
 
     def delete_chapter(self, user: UserContext, novel_id: NovelId, chapter_id: ChapterId) -> None:
         """Delete a chapter, readers' progress on it, and its content versions; later chapters move up."""
-        _require_editor(user)
+        _require_writer(self._novels, user)
         _load_owned_novel(self._novels, user, novel_id)
         _get_chapter(self._chapters, novel_id, chapter_id)
         with self._uow.atomic():
@@ -944,7 +960,7 @@ class ChapterMetadataUseCases:
 
     def reorder_chapters(self, user: UserContext, novel_id: NovelId, chapter_ids: Sequence[str]) -> list[Chapter]:
         """Apply a new order; ``chapter_ids`` must list every chapter exactly once."""
-        _require_editor(user)
+        _require_writer(self._novels, user)
         _load_owned_novel(self._novels, user, novel_id)
         requested = [ChapterId(chapter_id) for chapter_id in chapter_ids]
         if len(set(requested)) != len(requested):

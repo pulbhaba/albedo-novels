@@ -14,16 +14,19 @@ from sqlalchemy import (
     Double,
     ForeignKey,
     Index,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
     and_,
     case,
+    cast,
     create_engine,
     delete,
     exists,
     false,
     func,
+    literal,
     or_,
     select,
     update,
@@ -312,6 +315,22 @@ class SqlAlchemyNovelRepository:
             _copy_cover_image_to_row(cover, row)
             session.commit()
             return True
+
+    def rename_author(self, author_id: UserId, author_name: str) -> int:
+        with self._session_factory() as session:
+            differs = NovelRow.author_name != author_name
+            if session.get_bind().dialect.name == "mysql":
+                # MySQL's default collation ignores case and accents; compare
+                # bytes so that a case-only pen-name change is applied too.
+                differs = cast(NovelRow.author_name, LargeBinary) != cast(literal(author_name), LargeBinary)
+            result = session.execute(
+                update(NovelRow)
+                .where(NovelRow.author_id == str(author_id), or_(NovelRow.author_name.is_(None), differs))
+                .values(author_name=author_name)
+                .execution_options(synchronize_session=False)
+            )
+            session.commit()
+            return int(result.rowcount or 0)
 
     @staticmethod
     def _isbn_taken(session: Session, novel: Novel) -> bool:

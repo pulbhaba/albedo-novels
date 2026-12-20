@@ -101,7 +101,7 @@ def check_progress_round_trip(send: Send) -> None:
     _, whole = send("PUT", f"/novels/{NOVEL}/progress", body={"chapterId": FIRST, "position": 1})
     other_status, _ = send("GET", f"/novels/{NOVEL}/progress", user_id="reader-2")
 
-    assert (none_status, none_body["error"]) == (404, "not_found")
+    assert (none_status, none_body) == (204, None)
     assert status == get_status == 200
     assert set(saved) == PROGRESS_FIELDS
     assert {key: saved[key] for key in ("novelId", "chapterId", "chapterNumber", "position")} == {
@@ -110,7 +110,7 @@ def check_progress_round_trip(send: Send) -> None:
     assert loaded == saved
     assert (without_position["chapterId"], without_position["chapterNumber"], without_position["position"]) == (FIRST, 1, None)
     assert whole["position"] == 1.0
-    assert other_status == 404
+    assert other_status == 204
 
 
 def check_progress_rejections(send: Send) -> None:
@@ -137,7 +137,7 @@ def check_progress_rejections(send: Send) -> None:
         for method, body in (("PUT", {"chapterId": FIRST}), ("GET", None)):
             status, response = send(method, f"/novels/{NOVEL}/progress", roles=roles, body=body)
             assert (status, response["error"]) == (403, "forbidden")
-    assert send("GET", f"/novels/{NOVEL}/progress")[0] == 404
+    assert send("GET", f"/novels/{NOVEL}/progress") == (204, None)
 
 
 def check_library_and_novel_detail(send: Send) -> None:
@@ -177,7 +177,7 @@ def check_unpublish_and_delete_hide_or_remove_progress(send: Send) -> None:
     hidden_status, _ = send("GET", f"/novels/{NOVEL}/progress")
     _, library = send("GET", "/library")
     item = library["items"][0]
-    assert hidden_status == 404
+    assert hidden_status == 204
     assert (item["progress"], item["unreadChapterCount"], item["latestChapter"]["chapterId"]) == (None, 1, FIRST)
 
     send("POST", f"/manuscripts/{NOVEL}/chapters/{second}/publish", roles=EDITOR)
@@ -187,11 +187,12 @@ def check_unpublish_and_delete_hide_or_remove_progress(send: Send) -> None:
     deleted, _ = send("DELETE", f"/manuscripts/{NOVEL}/chapters/{second}", roles=EDITOR)
     gone_status, _ = send("GET", f"/novels/{NOVEL}/progress")
     send("POST", f"/manuscripts/{NOVEL}/chapters", roles=EDITOR, body={"title": "Again", "body": "Words"})
-    assert (deleted, gone_status) == (204, 404)
+    assert (deleted, gone_status) == (204, 204)
 
     send("PUT", f"/novels/{NOVEL}/progress", body={"chapterId": FIRST})
     send("DELETE", f"/manuscripts/{NOVEL}", roles=EDITOR)
-    assert send("GET", f"/novels/{NOVEL}/progress")[0] == 404
+    status, response = send("GET", f"/novels/{NOVEL}/progress")
+    assert (status, response["error"]) == (404, "not_found")
 
 
 SCENARIOS = pytest.mark.parametrize(

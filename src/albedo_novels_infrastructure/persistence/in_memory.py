@@ -187,6 +187,15 @@ class InMemoryNovelRepository:
         self._novels[novel_id] = replace(novel, cover_image=cover)
         return True
 
+    def rename_author(self, author_id: UserId, author_name: str) -> int:
+        stale = [
+            novel for novel in self._novels.values()
+            if novel.author_id == author_id and novel.author_name != author_name
+        ]
+        for novel in stale:
+            self._novels[novel.id] = replace(novel, author_name=author_name)
+        return len(stale)
+
     def get(self, novel_id: NovelId, for_update: bool = False) -> Novel | None:
         return self._novels.get(novel_id)
 

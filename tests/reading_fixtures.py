@@ -185,8 +185,7 @@ def check_progress_round_trip_and_reader_views(world: ReadingWorld) -> None:
     latest = before.reading.latest_chapter
     assert (latest.chapter_id, latest.number, latest.title) == (s.c, 3, "Chapter c")
     assert latest.published_at is not None
-    with pytest.raises(NotFoundError):
-        world.novels.get_progress(READER, s.novel_id)
+    assert world.novels.get_progress(READER, s.novel_id) is None
     detail = world.novels.get_novel_detail(READER, s.novel_id)
     assert (detail.in_library, detail.progress) == (True, None)
 
@@ -208,8 +207,7 @@ def check_progress_round_trip_and_reader_views(world: ReadingWorld) -> None:
     assert world.library_item(s.novel_id).reading.unread_chapter_count == 0
 
     # Progress is per user; another reader's library and detail are unaffected.
-    with pytest.raises(NotFoundError):
-        world.novels.get_progress(OTHER_READER, s.novel_id)
+    assert world.novels.get_progress(OTHER_READER, s.novel_id) is None
     other = world.novels.get_novel_detail(OTHER_READER, s.novel_id)
     assert (other.in_library, other.progress) == (False, None)
 
@@ -238,8 +236,7 @@ def check_progress_on_an_unpublished_chapter_reads_as_none(world: ReadingWorld) 
 
     world.chapters.unpublish_chapter(OWNER, s.novel_id, s.b)
 
-    with pytest.raises(NotFoundError):
-        world.novels.get_progress(READER, s.novel_id)
+    assert world.novels.get_progress(READER, s.novel_id) is None
     item = world.library_item(s.novel_id)
     assert (item.reading.progress, item.reading.unread_chapter_count) == (None, 2)
     assert world.novels.get_novel_detail(READER, s.novel_id).progress is None

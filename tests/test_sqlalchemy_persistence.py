@@ -213,3 +213,59 @@ def test_sqlalchemy_novel_repository_stores_and_compares_normalized_isbns() -> N
     assert novels.get(NovelId("novel-1")).isbn == "030640615X"
     with pytest.raises(DuplicateIsbnError):
         novels.save(_draft("novel-2", "0 306 40615 X"))
+
+
+def test_sqlalchemy_novel_repository_renames_only_the_authors_stale_novels() -> None:
+    novels, _, _ = _repositories()
+
+    def novel(novel_id: str, author_id: str, author_name: str | None) -> Novel:
+        return Novel(
+            id=NovelId(novel_id), title=novel_id, author_id=UserId(author_id), status=NovelStatus.DRAFT,
+            created_at="2026-08-01T00:00:00+00:00", updated_at="2026-08-01T00:00:00+00:00", author_name=author_name,
+        )
+
+    for item in (
+        novel("a", "author-1", "Old Name"),
+        novel("b", "author-1", None),
+        novel("c", "author-1", "New Name"),
+        novel("d", "author-2", "Old Name"),
+    ):
+        novels.save(item)
+
+    assert novels.rename_author(UserId("author-1"), "New Name") == 2
+    assert [novels.get(NovelId(novel_id)).author_name for novel_id in "abcd"] == ["New Name"] * 3 + ["Old Name"]
+    assert novels.get(NovelId("a")).updated_at == "2026-08-01T00:00:00+00:00"
+    assert novels.rename_author(UserId("author-1"), "New Name") == 0
+    assert novels.rename_author(UserId("author-1"), "new name") == 3
+    assert novels.rename_author(UserId("nobody"), "Anyone") == 0
+
+
+def test_sqlalchemy_rename_author_compares_bytes_on_mysql() -> None:
+    from sqlalchemy.dialects import mysql
+
+    from albedo_novels_infrastructure.persistence import sqlalchemy as persistence
+
+    executed: list[str] = []
+
+    class _Result:
+        rowcount = 1
+
+    class _Session:
+        def __enter__(self) -> "_Session":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def get_bind(self):  # noqa: ANN202
+            return create_engine("mysql+mysqlconnector://user:pass@localhost/db")
+
+        def execute(self, statement):  # noqa: ANN001, ANN202
+            executed.append(str(statement.compile(dialect=mysql.dialect())))
+            return _Result()
+
+        def commit(self) -> None:
+            return None
+
+    assert persistence.SqlAlchemyNovelRepository(_Session).rename_author(UserId("author-1"), "Name") == 1
+    assert "CAST(novels.author_name AS BINARY) != CAST(%s AS BINARY)" in executed[0]
