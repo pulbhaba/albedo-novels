@@ -392,16 +392,17 @@ class NovelUseCases:
         ))
         return self._progress_view(user, novel_id)
 
-    def get_progress(self, user: UserContext, novel_id: NovelId) -> ReadingProgressView:
-        """The reader's progress in a visible novel.
+    def get_progress(self, user: UserContext, novel_id: NovelId) -> ReadingProgressView | None:
+        """The reader's progress in a visible novel, or ``None`` before the first read.
 
-        Progress pointing at a chapter that is no longer published reads as
-        no progress (``NotFoundError``); it comes back if the chapter is
-        published again.
+        A missing or hidden novel raises ``NotFoundError``. Progress pointing
+        at a chapter that is no longer published reads as no progress
+        (``None``); it comes back if the chapter is published again.
         """
         _require_reader(user)
         self._visible_summary(novel_id)
-        return self._progress_view(user, novel_id)
+        state = self._reading.reading_states(user.user_id, [novel_id]).get(novel_id)
+        return state.progress if state is not None else None
 
     def _progress_view(self, user: UserContext, novel_id: NovelId) -> ReadingProgressView:
         state = self._reading.reading_states(user.user_id, [novel_id]).get(novel_id)

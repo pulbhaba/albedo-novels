@@ -514,9 +514,7 @@ def build_strategies(
         lambda request, user, params: _deleted(use_cases.delete_manuscript(user, NovelId(params["novel_id"])))
     )
     strategies["get_progress"] = UseCaseStrategy(
-        lambda request, user, params: HttpResponse(
-            200, progress_to_dict(use_cases.get_progress(user, NovelId(params["novel_id"])))
-        )
+        lambda request, user, params: _progress_response(use_cases.get_progress(user, NovelId(params["novel_id"])))
     )
     strategies["save_progress"] = UseCaseStrategy(
         lambda request, user, params: HttpResponse(
@@ -796,6 +794,11 @@ def novel_detail_to_dict(detail: NovelDetail) -> dict[str, Any]:
         "inLibrary": detail.in_library,
         "progress": progress_to_dict(detail.progress),
     }
+
+
+def _progress_response(view: ReadingProgressView | None) -> HttpResponse:
+    """``200`` with the reader's progress, or ``204`` with no body before the first read."""
+    return HttpResponse(204, None) if view is None else HttpResponse(200, progress_to_dict(view))
 
 
 def progress_to_dict(view: ReadingProgressView | None) -> dict[str, Any] | None:

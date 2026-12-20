@@ -473,7 +473,7 @@ so it follows them across devices. Require `ROLE_USER` (`403` otherwise).
 | Route | Request | Success |
 | --- | --- | --- |
 | `PUT /novels/{novelId}/progress` | `{"chapterId": string, "position"?: number or null}` | `200` reading progress |
-| `GET /novels/{novelId}/progress` | – | `200` reading progress; `404 not_found` when there is none |
+| `GET /novels/{novelId}/progress` | – | `200` reading progress; `204` with no body when the reader has none yet |
 
 Reading progress body:
 
@@ -495,7 +495,7 @@ Reading progress body:
   visible; otherwise `404 not_found` (drafts, unknown chapters, another
   novel's chapter, hidden or missing novels).
 - Progress that points at a chapter that is no longer published reads as no
-  progress: `GET` returns `404`, and `progress` is `null` in `GET /library`
+  progress: `GET` returns `204`, and `progress` is `null` in `GET /library`
   and `GET /novels/{novelId}` (unread counts then cover every published
   chapter). The stored row is kept, so republishing the chapter restores it.
   Deleting the chapter or the novel deletes the progress.
