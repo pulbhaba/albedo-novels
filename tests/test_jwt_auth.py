@@ -22,7 +22,7 @@ def test_jwt_config_reads_required_environment_values() -> None:
         }
     )
 
-    assert config.audience == "albedo-novel-service"
+    assert config.audiences == ("albedo-novel-service",)
 
 
 def test_jwt_config_rejects_missing_values() -> None:
@@ -46,12 +46,12 @@ def test_runtime_config_reads_adapter_environment_values() -> None:
     )
 
 def test_verifier_builds_user_context_from_valid_claims(monkeypatch: pytest.MonkeyPatch) -> None:
-    config = JwtConfig("issuer", "audience", "https://auth.example.test/jwks")
+    config = JwtConfig("issuer", ("audience",), "https://auth.example.test/jwks")
 
     def decode(token: str, key: str, **kwargs: object) -> dict[str, object]:
         assert token == "access-token"
         assert key == "public-key"
-        assert kwargs["audience"] == "audience"
+        assert kwargs["audience"] == ["audience"]
         assert kwargs["issuer"] == "issuer"
         return {"sub": "reader-1", "roles": ["ROLE_READER", "ROLE_EDITOR"]}
 
@@ -64,7 +64,7 @@ def test_verifier_builds_user_context_from_valid_claims(monkeypatch: pytest.Monk
 
 
 def test_verifier_maps_invalid_tokens_to_authentication_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    config = JwtConfig("issuer", "audience", "https://auth.example.test/jwks")
+    config = JwtConfig("issuer", ("audience",), "https://auth.example.test/jwks")
 
     def decode(*_args: object, **_kwargs: object) -> None:
         raise ExpiredSignatureError("expired")

@@ -18,15 +18,19 @@ class AuthenticationError(Exception):
 @dataclass(frozen=True)
 class JwtConfig:
     issuer: str
-    audience: str
+    audiences: tuple[str, ...]
     jwks_url: str
+
+    def __post_init__(self) -> None:
+        if not self.audiences:
+            raise ValueError("At least one allowed token audience is required.")
 
     @classmethod
     def from_environment(cls, environment: Mapping[str, str] | None = None) -> "JwtConfig":
         config = RuntimeConfig.from_environment(environment)
         return cls(
             issuer=config.auth_issuer,
-            audience=config.auth_audience,
+            audiences=config.auth_audiences,
             jwks_url=config.auth_jwks_url,
         )
 
@@ -43,7 +47,9 @@ class JwtVerifier:
                 token,
                 signing_key.key,
                 algorithms=["RS256", "RS384", "RS512"],
-                audience=self._config.audience,
+                # PyJWT accepts the token when any of its ``aud`` values
+                # (string or array) matches one of the allowed audiences.
+                audience=list(self._config.audiences),
                 issuer=self._config.issuer,
                 options={"require": ["exp", "iss", "aud", "sub", "roles"]},
             )
