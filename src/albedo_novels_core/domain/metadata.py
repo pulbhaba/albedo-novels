@@ -11,6 +11,7 @@ import unicodedata
 from urllib.parse import urlsplit
 
 from albedo_novels_core.domain.models import CompletionStatus, Genre
+from albedo_novels_core.domain.text import has_disallowed_character
 
 
 MAX_TITLE_LENGTH = 255
@@ -197,7 +198,11 @@ def parse_genre_slug(value: object, field: str = "slug") -> str:
 
 
 def parse_genre_name(value: object, field: str = "name") -> str:
-    """A genre's display name: whitespace collapsed, 1 to 60 characters, no control characters."""
+    """A genre's display name: whitespace collapsed, 1 to 60 characters, no control or format characters.
+
+    A zero-width joiner or non-joiner between two visible characters is kept, so
+    scripts such as Sinhala can be written.
+    """
     if not isinstance(value, str):
         raise ValidationError(field, f"{field} is required and must be a non-empty string.")
     name = " ".join(value.split())
@@ -205,7 +210,7 @@ def parse_genre_name(value: object, field: str = "name") -> str:
         raise ValidationError(field, f"{field} is required and must be a non-empty string.")
     if len(name) > MAX_GENRE_NAME_LENGTH:
         raise ValidationError(field, f"{field} must be {MAX_GENRE_NAME_LENGTH} characters or fewer.")
-    if any(unicodedata.category(character)[0] == "C" for character in name):
+    if has_disallowed_character(name):
         raise ValidationError(field, f"{field} must not contain control or format characters.")
     return name
 
@@ -214,13 +219,17 @@ MAX_TAKEDOWN_REASON_LENGTH = 500
 
 
 def parse_takedown_reason(value: object, field: str = "reason") -> str:
-    """Why a novel was taken down: trimmed, 1 to 500 characters; line breaks are kept."""
+    """Why a novel was taken down: trimmed, 1 to 500 characters; line breaks are kept.
+
+    Other control and format characters are refused, except a zero-width joiner
+    or non-joiner between two visible characters.
+    """
     if not isinstance(value, str) or not value.strip():
         raise ValidationError(field, f"{field} is required and must be a non-empty string.")
     reason = value.strip()
     if len(reason) > MAX_TAKEDOWN_REASON_LENGTH:
         raise ValidationError(field, f"{field} must be {MAX_TAKEDOWN_REASON_LENGTH} characters or fewer.")
-    if any(unicodedata.category(character) in {"Cc", "Cf"} and character not in "\r\n\t" for character in reason):
+    if has_disallowed_character(reason, categories={"Cc", "Cf"}, allowed="\r\n\t"):
         raise ValidationError(field, f"{field} must not contain control or format characters other than line breaks and tabs.")
     return reason
 
