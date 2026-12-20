@@ -200,8 +200,8 @@ def parse_genre_slug(value: object, field: str = "slug") -> str:
 def parse_genre_name(value: object, field: str = "name") -> str:
     """A genre's display name: whitespace collapsed, 1 to 60 characters, no control or format characters.
 
-    A zero-width joiner or non-joiner between two visible characters is kept, so
-    scripts such as Sinhala can be written.
+    Zero-width joiners accepted by the shared joiner rule are kept, so scripts
+    such as Sinhala can be written.
     """
     if not isinstance(value, str):
         raise ValidationError(field, f"{field} is required and must be a non-empty string.")
@@ -221,15 +221,15 @@ MAX_TAKEDOWN_REASON_LENGTH = 500
 def parse_takedown_reason(value: object, field: str = "reason") -> str:
     """Why a novel was taken down: trimmed, 1 to 500 characters; line breaks are kept.
 
-    Other control and format characters are refused, except a zero-width joiner
-    or non-joiner between two visible characters.
+    Other control, format, separator, private-use, and unassigned characters
+    are refused, except zero-width joiners accepted by the shared joiner rule.
     """
     if not isinstance(value, str) or not value.strip():
         raise ValidationError(field, f"{field} is required and must be a non-empty string.")
     reason = value.strip()
     if len(reason) > MAX_TAKEDOWN_REASON_LENGTH:
         raise ValidationError(field, f"{field} must be {MAX_TAKEDOWN_REASON_LENGTH} characters or fewer.")
-    if has_disallowed_character(reason, categories={"Cc", "Cf"}, allowed="\r\n\t"):
+    if has_disallowed_character(reason, allowed="\r\n\t"):
         raise ValidationError(field, f"{field} must not contain control or format characters other than line breaks and tabs.")
     return reason
 

@@ -293,6 +293,9 @@ SINHALA_ZWNJ = "ක්\u200cෂ කතා"
 def check_joiners_are_kept_in_every_text_field(send: Send) -> None:
     status, taken = send("POST", f"/moderation/novels/{NOVEL}/takedown", roles=ADMIN, body={"reason": SINHALA})
     assert (status, taken["moderation"]["reason"]) == (200, SINHALA)
+    chillu = "അവന\u0d4d\u200d പോയി"
+    status, taken = send("POST", f"/moderation/novels/{NOVEL}/takedown", roles=ADMIN, body={"reason": chillu})
+    assert (status, taken["moderation"]["reason"]) == (200, chillu)
 
     status, genre = send("POST", "/moderation/genres", roles=ADMIN, body={"slug": "sri-lanka", "name": SINHALA})
     assert (status, genre["name"]) == (201, SINHALA)
@@ -314,6 +317,8 @@ def check_joiners_are_kept_in_every_text_field(send: Send) -> None:
         (f"/moderation/novels/{NOVEL}/takedown", {"reason": "\u200dශ්රී"}, "reason"),
         (f"/moderation/novels/{NOVEL}/takedown", {"reason": "ශ්රී \u200c"}, "reason"),
         (f"/moderation/novels/{NOVEL}/takedown", {"reason": "ශ්\u200d\u202eරී"}, "reason"),
+        (f"/moderation/novels/{NOVEL}/takedown", {"reason": "a\t\u200db"}, "reason"),
+        (f"/moderation/novels/{NOVEL}/takedown", {"reason": "a\u2028b"}, "reason"),
         ("/moderation/genres", {"slug": "joined", "name": "\u200cශ්රී"}, "name"),
         ("/moderation/genres", {"slug": "joined", "name": "ශ්\u200d\u200bරී"}, "name"),
     ):

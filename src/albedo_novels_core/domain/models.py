@@ -61,11 +61,11 @@ MAX_DISPLAY_NAME_LENGTH = 50
 def sanitize_display_name(value: object) -> str | None:
     """Return a safe pen name from a token claim, or ``None`` if it is unusable.
 
-    Mirrors the auth service's display-name rules: whitespace is trimmed and
-    collapsed; control and format characters (bidi overrides and isolates,
-    zero-width spaces and marks, BOM) make the name invalid, except a
-    zero-width joiner or non-joiner between two visible characters; and names longer than
-    ``MAX_DISPLAY_NAME_LENGTH`` code points are invalid.
+    Whitespace is trimmed and collapsed; control and format characters (bidi
+    overrides and isolates, zero-width spaces and marks, BOM) make the name
+    invalid, except zero-width joiners and non-joiners accepted by the shared
+    joiner rule in :mod:`albedo_novels_core.domain.text`; and names longer
+    than ``MAX_DISPLAY_NAME_LENGTH`` code points are invalid.
     """
     if not isinstance(value, str):
         return None
