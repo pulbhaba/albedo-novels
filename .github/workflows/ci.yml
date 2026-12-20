@@ -77,6 +77,7 @@ jobs:
               "boto3/__init__.py",
               "jwt/__init__.py",
               "mysql/connector/__init__.py",
+              "PIL/__init__.py",
               "sqlalchemy/__init__.py",
           }
 
@@ -88,6 +89,31 @@ jobs:
               raise SystemExit(f"Lambda package is missing required entries: {sorted(missing)}")
           print(f"Verified handler and runtime packages in {artifact}")
           PY
+
+      - name: Verify Pillow imports on the Lambda runtime
+        run: |
+          set -euo pipefail
+          runtime_dir="$(mktemp -d)"
+          .venv/bin/python -m zipfile -e dist/albedo-novels-lambda.zip "${runtime_dir}"
+          docker run --rm --platform linux/amd64 \
+            --volume "${runtime_dir}:/var/task:ro" \
+            --workdir /var/task \
+            --entrypoint python3 \
+            public.ecr.aws/lambda/python:3.12 \
+            -I -c '
+          import io, sys
+          sys.path.insert(0, "/var/task")
+          import PIL.Image, PIL.features
+          assert PIL.__file__.startswith("/var/task/"), PIL.__file__
+          for feature in ("jpg", "zlib", "webp"):
+              assert PIL.features.check(feature), f"Pillow lacks {feature} support"
+          for image_format in ("JPEG", "PNG", "WEBP"):
+              buffer = io.BytesIO()
+              PIL.Image.new("RGB", (8, 8), "red").save(buffer, image_format)
+              buffer.seek(0)
+              PIL.Image.open(buffer).load()
+          print(f"Pillow {PIL.__version__} loads JPEG, PNG and WebP on {sys.version.split()[0]}")
+          '
 
       - name: Build server wheel
         run: |
