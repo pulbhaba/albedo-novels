@@ -169,7 +169,7 @@ Every novel response uses these fields. Reader views (`/novels`,
 | `id` | string | Novel ID |
 | `title` | string | 1–255 characters |
 | `authorId` | string | Author's token subject |
-| `authorName` | string | Pen name from the token `name` claim, else the subject; refreshed on every create and update by the author. The claim is trimmed and whitespace-collapsed; it is ignored (the subject is used) when longer than 50 characters or when it contains control or format characters such as bidi overrides or zero-width spaces (a zero-width joiner between visible characters is allowed) |
+| `authorName` | string | Pen name from the token `name` claim, else the subject. It changes on every manuscript write by the author (novel create, update, and delete; chapter create, save, rename, publish, unpublish, reorder, and delete; cover upload and removal): when the token carries a usable `name` that differs from the stored name, every novel of that author is renamed at once, without changing `updatedAt`. Reads and reader or administrator requests never change it. The claim is trimmed and whitespace-collapsed; it is ignored (the subject is used) when longer than 50 characters or when it contains control or format characters such as bidi overrides or zero-width spaces (a zero-width joiner between visible characters is allowed) |
 | `isbn` | string or `null` | Stored without hyphens or spaces, upper-case `X` |
 | `status` | `"draft"` or `"published"` | Publication status; changes only by publishing a chapter |
 | `createdAt`, `updatedAt` | ISO-8601 string | `updatedAt` also moves whenever a chapter is published |

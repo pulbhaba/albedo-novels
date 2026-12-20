@@ -20,7 +20,7 @@ from albedo_novels_core.domain.cover import (
     require_matching_format,
 )
 from albedo_novels_core.domain.models import CoverImage, Novel, NovelId, NovelStats, NovelSummary, UserContext
-from albedo_novels_core.application.use_cases import NoTransaction, _require_editor
+from albedo_novels_core.application.use_cases import NoTransaction, _require_editor, _require_writer
 
 
 @dataclass(frozen=True)
@@ -56,7 +56,7 @@ class CoverUseCases:
 
     def upload(self, user: UserContext, novel_id: NovelId, content_type: object, data: bytes) -> NovelSummary:
         """Validate, re-encode, and store a cover for an owned manuscript; return the manuscript."""
-        _require_editor(user)
+        _require_writer(self._novels, user)
         self._owned(user, novel_id)
         media_type = parse_cover_media_type(content_type)
         require_cover_size(data)
@@ -75,7 +75,7 @@ class CoverUseCases:
 
     def remove(self, user: UserContext, novel_id: NovelId) -> None:
         """Remove the uploaded cover of an owned manuscript; removing none is a success."""
-        _require_editor(user)
+        _require_writer(self._novels, user)
         with self._uow.atomic():
             previous = self._owned(user, novel_id, for_update=True).cover_image
             if previous is not None:

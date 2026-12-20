@@ -1,6 +1,8 @@
 """Focused tests for the framework-free novel use cases."""
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
 from albedo_novels_core.application import (
@@ -46,6 +48,12 @@ class InMemoryNovelRepository:
 
     def count_all(self) -> int:
         return len(self.novels)
+
+    def rename_author(self, author_id: UserId, author_name: str) -> int:
+        stale = [n for n in self.novels.values() if n.author_id == author_id and n.author_name != author_name]
+        for novel in stale:
+            self.novels[novel.id] = dataclasses.replace(novel, author_name=author_name)
+        return len(stale)
 
 
 class InMemoryLibraryRepository:
@@ -346,3 +354,26 @@ def test_create_and_update_store_the_normalized_isbn() -> None:
 
     assert created.novel.isbn == "030640615X"
     assert updated.novel.isbn == "9780306406157"
+
+
+def test_an_editor_write_renames_every_novel_of_the_author_only() -> None:
+    other = dataclasses.replace(_draft(), id=NovelId("novel-other"), author_id=UserId("author-2"), author_name="Kept")
+    use_cases, novels, _ = _use_cases(InMemoryNovelRepository([_draft(), _published(), other]))
+    claims = {"name": "  New   Pen "}
+
+    use_cases.get_manuscript(UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}), claims), _draft().id)
+    with pytest.raises(ForbiddenError):
+        use_cases.create_novel(
+            UserContext(UserId("author-1"), frozenset({"ROLE_USER", "ROLE_ADMIN"}), claims),
+            CreateNovelCommand(title="T", author_id=UserId("author-1")),
+        )
+    assert {novel.author_name for novel in novels.novels.values()} == {None, "Kept"}
+
+    use_cases.update_manuscript(
+        UserContext(UserId("author-1"), frozenset({"ROLE_EDITOR"}), claims), _draft().id, UpdateNovelCommand(title="T"),
+    )
+
+    assert {novel.id: novel.author_name for novel in novels.novels.values()} == {
+        _draft().id: "New Pen", _published().id: "New Pen", other.id: "Kept",
+    }
+    assert novels.novels[_published().id].updated_at == _published().updated_at

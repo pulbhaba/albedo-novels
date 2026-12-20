@@ -121,9 +121,14 @@ class UserContext:
         return self.has_role(ROLE_ADMIN)
 
     @property
+    def pen_name(self) -> str | None:
+        """The sanitized ``name`` claim, or ``None`` when the token has no usable name."""
+        return sanitize_display_name(self.claims.get("name")) if self.claims else None
+
+    @property
     def display_name(self) -> str:
         """The sanitized ``name`` claim, falling back to the subject when unusable."""
-        name = sanitize_display_name(self.claims.get("name")) if self.claims else None
+        name = self.pen_name
         return name if name is not None else str(self.user_id)
 
 
