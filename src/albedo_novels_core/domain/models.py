@@ -3,8 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 import re
-import unicodedata
 from typing import Any, Iterable, Mapping, NewType
+
+from albedo_novels_core.domain.text import has_disallowed_character
 
 
 NovelId = NewType("NovelId", str)
@@ -55,36 +56,25 @@ def normalize_isbn(value: str | None) -> str | None:
 
 
 MAX_DISPLAY_NAME_LENGTH = 50
-_ZERO_WIDTH_JOINER = "\u200d"
 
 
 def sanitize_display_name(value: object) -> str | None:
     """Return a safe pen name from a token claim, or ``None`` if it is unusable.
 
-    Mirrors the auth service's display-name rules: whitespace is trimmed and
-    collapsed; control and format characters (bidi overrides and isolates,
-    zero-width spaces and marks, BOM) make the name invalid, except a
-    zero-width joiner between two visible characters; and names longer than
-    ``MAX_DISPLAY_NAME_LENGTH`` code points are invalid.
+    Whitespace is trimmed and collapsed; control and format characters (bidi
+    overrides and isolates, zero-width spaces and marks, BOM) make the name
+    invalid, except zero-width joiners and non-joiners accepted by the shared
+    joiner rule in :mod:`albedo_novels_core.domain.text`; and names longer
+    than ``MAX_DISPLAY_NAME_LENGTH`` code points are invalid.
     """
     if not isinstance(value, str):
         return None
     name = " ".join(value.split())
     if not name or len(name) > MAX_DISPLAY_NAME_LENGTH:
         return None
-    for index, character in enumerate(name):
-        if character == _ZERO_WIDTH_JOINER:
-            before = name[index - 1] if index > 0 else ""
-            after = name[index + 1] if index + 1 < len(name) else ""
-            if not (_is_visible(before) and _is_visible(after)):
-                return None
-        elif unicodedata.category(character) in {"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"}:
-            return None
+    if has_disallowed_character(name):
+        return None
     return name
-
-
-def _is_visible(character: str) -> bool:
-    return bool(character) and not character.isspace() and unicodedata.category(character)[0] not in {"C", "Z"}
 
 
 ROLE_USER = "ROLE_USER"

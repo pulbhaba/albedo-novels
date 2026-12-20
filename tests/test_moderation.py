@@ -411,6 +411,22 @@ def test_genre_administration(world: World) -> None:
     assert "space-opera" in [genre.slug for genre in world.novel_use_cases.list_genres(READER)]
 
 
+def test_sinhala_joiners_are_stored_in_reasons_and_genre_names(world: World) -> None:
+    sri = "ශ්\u200dරී ලංකා"
+    novel_id, _ = world.published_novel("Glass")
+
+    assert world.moderation.take_down(ADMIN, novel_id, sri).novel.moderation.reason == sri
+    assert world.novels.get(novel_id).moderation.reason == sri
+    assert world.moderation.create_genre(ADMIN, "sri-lanka", sri).genre.name == sri
+    assert next(item.genre.name for item in world.moderation.list_genres(ADMIN) if item.genre.slug == "sri-lanka") == sri
+    for operation in (
+        lambda: world.moderation.take_down(ADMIN, novel_id, "\u200dශ්රී"),
+        lambda: world.moderation.create_genre(ADMIN, "joined", "ශ්\u200d\u202eරී"),
+    ):
+        with pytest.raises(ValidationError):
+            operation()
+
+
 def test_admin_reads_issue_no_writes(world: World) -> None:
     if world.engine is None:
         pytest.skip("SQL statement recording only")

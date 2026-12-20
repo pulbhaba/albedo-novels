@@ -284,6 +284,48 @@ def check_genre_management(send: Send) -> None:
         assert (path, status, response["error"], response.get("field")) == (path, *expected)
 
 
+# Sinhala "ශ්‍රී" needs a zero-width joiner after the al-lakuna; "ක්‌ෂ" keeps the
+# non-joiner between two letters.
+SINHALA = "ශ්\u200dරී ලංකා කතා"
+SINHALA_ZWNJ = "ක්\u200cෂ කතා"
+
+
+def check_joiners_are_kept_in_every_text_field(send: Send) -> None:
+    status, taken = send("POST", f"/moderation/novels/{NOVEL}/takedown", roles=ADMIN, body={"reason": SINHALA})
+    assert (status, taken["moderation"]["reason"]) == (200, SINHALA)
+    chillu = "അവന\u0d4d\u200d പോയി"
+    status, taken = send("POST", f"/moderation/novels/{NOVEL}/takedown", roles=ADMIN, body={"reason": chillu})
+    assert (status, taken["moderation"]["reason"]) == (200, chillu)
+
+    status, genre = send("POST", "/moderation/genres", roles=ADMIN, body={"slug": "sri-lanka", "name": SINHALA})
+    assert (status, genre["name"]) == (201, SINHALA)
+    status, renamed = send("PATCH", "/moderation/genres/sri-lanka", roles=ADMIN, body={"name": SINHALA_ZWNJ})
+    assert (status, renamed["name"]) == (200, SINHALA_ZWNJ)
+
+    status, novel = send(
+        "POST", "/manuscripts", roles=EDITOR, claims={"name": SINHALA},
+        body={"title": SINHALA, "tags": [SINHALA_ZWNJ]},
+    )
+    assert (status, novel["title"], novel["tags"], novel["authorName"]) == (201, SINHALA, [SINHALA_ZWNJ], SINHALA)
+    status, chapter = send("POST", f"/manuscripts/{novel['id']}/chapters", roles=EDITOR, body={"title": SINHALA})
+    assert (status, chapter["title"]) == (201, SINHALA)
+    path = f"/manuscripts/{novel['id']}/chapters/{chapter['chapterId']}"
+    status, chapter = send("PATCH", path, roles=EDITOR, body={"title": SINHALA_ZWNJ})
+    assert (status, chapter["title"]) == (200, SINHALA_ZWNJ)
+
+    for path, body, field in (
+        (f"/moderation/novels/{NOVEL}/takedown", {"reason": "\u200dශ්රී"}, "reason"),
+        (f"/moderation/novels/{NOVEL}/takedown", {"reason": "ශ්රී \u200c"}, "reason"),
+        (f"/moderation/novels/{NOVEL}/takedown", {"reason": "ශ්\u200d\u202eරී"}, "reason"),
+        (f"/moderation/novels/{NOVEL}/takedown", {"reason": "a\t\u200db"}, "reason"),
+        (f"/moderation/novels/{NOVEL}/takedown", {"reason": "a\u2028b"}, "reason"),
+        ("/moderation/genres", {"slug": "joined", "name": "\u200cශ්රී"}, "name"),
+        ("/moderation/genres", {"slug": "joined", "name": "ශ්\u200d\u200bරී"}, "name"),
+    ):
+        status, response = send("POST", path, roles=ADMIN, body=body)
+        assert (status, response["error"], response["field"]) == (400, "validation_error", field)
+
+
 SCENARIOS = pytest.mark.parametrize(
     "scenario",
     [
@@ -294,6 +336,7 @@ SCENARIOS = pytest.mark.parametrize(
         check_takedown_validation,
         check_author_sees_takedown_and_cannot_publish,
         check_genre_management,
+        check_joiners_are_kept_in_every_text_field,
     ],
     ids=lambda scenario: scenario.__name__.removeprefix("check_"),
 )
