@@ -13,6 +13,7 @@ from sqlalchemy import create_engine, inspect
 
 from albedo_novels_core.domain.models import UserContext, UserId
 from albedo_novels_infrastructure.composition import _mysql_session_factory
+from albedo_novels_infrastructure.persistence.migrations import MIGRATIONS
 from albedo_novels_infrastructure.persistence.in_memory import (
     InMemoryChapterRepository,
     InMemoryLibraryRepository,
@@ -238,6 +239,32 @@ def test_create_novel_returns_owned_draft() -> None:
     assert body["authorId"] == "creator-1"
     assert body["isbn"] == "978000000099"
     assert body["status"] == "draft"
+
+
+def test_local_app_startup_logs_schema_migrations_at_info(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("LOG_LEVEL", raising=False)
+    monkeypatch.setenv("NOVELS_DB_URL", f"sqlite:///{tmp_path / 'novels.db'}")
+    monkeypatch.setenv("NOVELS_CHAPTER_CONTENT_DIR", str(tmp_path / "chapter-content"))
+
+    async def run_lifespan() -> None:
+        async with local_app._lifespan(local_app.app):
+            pass
+
+    _mysql_session_factory.cache_clear()
+    try:
+        asyncio.run(run_lifespan())
+    finally:
+        _mysql_session_factory.cache_clear()
+
+    output = capsys.readouterr().err.splitlines()
+    assert [line for line in output if "applying schema migration" in line] == [
+        f"INFO:     albedo_novels.migrations - applying schema migration {migration.version}: {migration.description}"
+        for migration in MIGRATIONS
+    ]
 
 
 def test_local_app_loads_and_writes_novels_using_configured_database(

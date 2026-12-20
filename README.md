@@ -59,6 +59,14 @@ suitable for the local stack and are pre-populated in
   named Docker volume there.
 - `CORS_ALLOWED_ORIGINS` — comma-separated browser origins allowed by the local
   adapter and Lambda responses. Defaults to no allowed origins.
+- `LOG_LEVEL` — level for the service's application loggers (the
+  `albedo_novels` hierarchy, for example `albedo_novels.migrations`): `DEBUG`,
+  `INFO`, `WARNING`, `ERROR`, or `CRITICAL`, case-insensitive. Defaults to
+  `INFO`; an unknown value also means `INFO`. The local server writes these
+  records to standard error next to Uvicorn's own lines (for example
+  `INFO:     albedo_novels.migrations - applying schema migration 0001: ...`),
+  so they appear in `docker logs`. Uvicorn's access and server logs are not
+  affected. The Lambda adapter honours the same variable for its JSON records.
 
 Override these in `infrastructure/.env` to point the novels service at an
 external auth or database deployment.

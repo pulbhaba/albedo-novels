@@ -24,10 +24,13 @@ from albedo_novels_infrastructure.http import (
     payload_too_large_response,
     request_body_limit,
 )
+from albedo_novels_infrastructure.observability import configure_local_logging
 
 
 @asynccontextmanager
 async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
+    # Before anything logs, so startup records such as schema migrations show up.
+    configure_local_logging()
     # Fail fast on missing or empty authentication settings (issuer, audiences, JWKS).
     RuntimeConfig.from_environment()
     database_url = configured_database_url()
