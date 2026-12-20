@@ -14,7 +14,7 @@ from albedo_novels_infrastructure.composition import (
     configured_database_url,
     prepare_local_database,
 )
-from albedo_novels_infrastructure.config import ALLOWED_HEADERS, ALLOWED_METHODS, cors_allowed_origins
+from albedo_novels_infrastructure.config import ALLOWED_HEADERS, ALLOWED_METHODS, RuntimeConfig, cors_allowed_origins
 from albedo_novels_infrastructure.http import (
     HttpApplication,
     HttpRequest,
@@ -28,6 +28,8 @@ from albedo_novels_infrastructure.http import (
 
 @asynccontextmanager
 async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
+    # Fail fast on missing or empty authentication settings (issuer, audiences, JWKS).
+    RuntimeConfig.from_environment()
     database_url = configured_database_url()
     if database_url is not None:
         prepare_local_database(database_url)

@@ -1372,3 +1372,15 @@ def test_streamed_body_without_content_length_is_capped() -> None:
     response = _request("GET", "/health", content=b"x" * (3 * 1024 * 1024 + 1))
     assert (response.status_code, response.json()["error"]) == (413, "payload_too_large")
     assert _request("GET", "/health", content=b"x" * 1024).status_code == 200
+
+
+def test_local_app_startup_fails_fast_without_token_audiences(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AUTH_AUDIENCE", raising=False)
+    monkeypatch.setenv("AUTH_AUDIENCES", " , ")
+
+    async def run_lifespan() -> None:
+        async with local_app._lifespan(local_app.app):
+            pass
+
+    with pytest.raises(ValueError, match="AUTH_AUDIENCES"):
+        asyncio.run(run_lifespan())

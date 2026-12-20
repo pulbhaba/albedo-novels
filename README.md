@@ -38,9 +38,16 @@ suitable for the local stack and are pre-populated in
 - `AUTH_ISSUER` — issuer claim expected on incoming access tokens. Defaults
   to `http://localhost:8080`, matching the public issuer in access tokens
   issued by the in-stack auth service.
-- `AUTH_AUDIENCE` — audience claim expected on incoming access tokens.
-  Defaults to `albedo-client`, matching the client ID carried in local web
-  tokens.
+- `AUTH_AUDIENCES` — comma-separated list of allowed audiences for incoming
+  access tokens. The auth service sets `aud` to the requesting client ID, so
+  set it to `albedo-client,albedo-mobile` to accept both web and mobile
+  tokens. A token is accepted when its `aud` claim (a string or an array)
+  contains at least one listed value. Takes precedence over `AUTH_AUDIENCE`
+  whenever it is set to a non-blank value.
+- `AUTH_AUDIENCE` — legacy single allowed audience, used only when
+  `AUTH_AUDIENCES` is unset or blank. The local stack currently sets it to
+  `albedo-client`, which accepts web tokens only. Startup fails when neither
+  variable yields at least one audience.
 - `AUTH_JWKS_URL` — JWKS endpoint used to verify token signatures. Defaults
   to `http://auth-api:8080/oauth2/jwks`, the in-stack auth-api endpoint.
 - `NOVELS_DB_URL` — SQLAlchemy connection URL for persistent novel, library,
@@ -790,8 +797,8 @@ credentials or this bucket setting.
 
 For the shared MySQL, auth-api, novels-api, and frontend stack, run Compose
 from the [`albedo-infrastructure`](https://github.com/pulbhaba/albedo-infrastructure)
-repository. The local server uses `AUTH_ISSUER`, `AUTH_AUDIENCE`, and
-`AUTH_JWKS_URL`; when auth-api runs in Compose, the JWKS URL is
+repository. The local server uses `AUTH_ISSUER`, `AUTH_AUDIENCES` (or the legacy
+`AUTH_AUDIENCE`), and `AUTH_JWKS_URL`; when auth-api runs in Compose, the JWKS URL is
 `http://auth-api:8080/oauth2/jwks`.
 
 ## Authentication configuration
@@ -801,9 +808,16 @@ these values in the Lambda environment (or in the shell running it):
 
 ```text
 AUTH_ISSUER=https://auth.example.com
-AUTH_AUDIENCE=albedo-novel-service
+AUTH_AUDIENCES=albedo-client,albedo-mobile
 AUTH_JWKS_URL=https://auth.example.com/.well-known/jwks.json
 ```
+
+`AUTH_AUDIENCES` lists every OAuth client whose tokens the service accepts; a
+token is valid when its `aud` claim (string or array) contains any listed
+value. When `AUTH_AUDIENCES` is unset or blank, the single-value
+`AUTH_AUDIENCE` is used instead. Configuration that yields no audience (for
+example `AUTH_AUDIENCES=,`) is rejected at startup. Issuer, signature, and
+expiry checks do not depend on the audience list.
 
 Tokens must contain `sub` and `roles` claims; an optional `name` claim supplies
 the author's pen name. The adapter accepts a roles array
